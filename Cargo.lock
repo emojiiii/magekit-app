@@ -3476,28 +3476,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "59b763457f77f231e128f9cd5d29b34a41905f13b6ea8293e4763b479f5b156c"
 
 [[package]]
-name = "gpui-router"
-version = "0.2.7"
-dependencies = [
- "gpui-fast",
- "gpui-router-macros",
- "hashbrown 0.16.1",
- "matchit",
- "smallvec",
-]
-
-[[package]]
-name = "gpui-router-macros"
-version = "0.2.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "59c6c7f1218478fa57494b30acdf2000d526f210f3c4abc978c1fde7e7849bbc"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "granit-parser"
 version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4695,7 +4673,6 @@ dependencies = [
  "gpui-fast",
  "gpui-kit",
  "gpui-pre-reqwest-client",
- "gpui-router",
  "live_recorder",
  "magekit-capture",
  "magekit-shared",
@@ -4860,12 +4837,6 @@ dependencies = [
  "tendril",
  "xml5ever",
 ]
-
-[[package]]
-name = "matchit"
-version = "0.8.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2f926ade0c4e170215ae43342bf13b9310a437609c81f29f86c5df6657582ef9"
 
 [[package]]
 name = "maybe-rayon"

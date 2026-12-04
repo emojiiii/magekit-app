@@ -6,6 +6,7 @@
 //! - 所有操作委托给 AppState
 
 use crate::app::AppState;
+use crate::ui::main_window::Page;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -13,7 +14,6 @@ use gpui_kit::component::empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedi
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::*;
-use gpui_router::use_navigate;
 use magekit_shared::{TaskId, TaskState, TaskStatus};
 use std::{collections::HashSet, sync::Arc};
 
@@ -79,6 +79,8 @@ pub struct TasksPage {
     layout: Vec<(TaskId, std::mem::Discriminant<TaskState>)>,
     _listener: Task<()>,
 }
+
+impl EventEmitter<Page> for TasksPage {}
 
 impl TasksPage {
     pub fn new(app_state: Arc<AppState>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -509,9 +511,7 @@ impl TasksPage {
                     .primary()
                     .icon(IconName::Plus)
                     .label(crate::i18n::tr("新建下载"))
-                    .on_click(cx.listener(|_, _, _, cx| {
-                        use_navigate(cx)("/".into());
-                    })),
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(Page::Home))),
             )
     }
 

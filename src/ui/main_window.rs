@@ -1,22 +1,41 @@
 //! 主窗口组件
 //!
-//! 应用程序的主窗口，使用路由系统管理页面切换。
+//! 主窗口持有当前页面和所有页面的实体。
 
 use crate::app::AppState;
-use crate::ui::layout::{AppLayout, not_found_page};
+use crate::ui::layout::AppLayout;
 use crate::ui::pages::{
     CapturePage, ChannelPage, HomePage, RecordingPage, SettingsPage, TasksPage, ToolsPage,
 };
 use gpui::*;
-use gpui_kit::component::*;
-use gpui_router::{Route, Routes};
+use gpui_kit::component::ActiveTheme;
 use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Page {
+    #[default]
+    Home,
+    Recording,
+    Capture,
+    Channel,
+    Tasks,
+    Tools,
+    Settings,
+}
+
+impl Page {
+    fn select(&mut self, destination: Self, origin: Option<Self>) -> bool {
+        if *self == destination || origin.is_some_and(|origin| origin != *self) {
+            return false;
+        }
+        *self = destination;
+        true
+    }
+}
 
 /// 主窗口组件
 pub struct MainWindow {
-    /// 应用状态
-    #[allow(dead_code)]
-    app_state: Arc<AppState>,
+    page: Page,
     /// 缓存的首页 Entity
     home_page: Entity<HomePage>,
     /// 缓存的任务页 Entity
@@ -45,6 +64,20 @@ impl MainWindow {
         let recording_page = cx.new(|cx| RecordingPage::new(app_state.clone(), window, cx));
         let capture_page = cx.new(|cx| CapturePage::new(app_state.clone(), window, cx));
 
+        // 异步入队结束时，只有来源页面仍然可见才切换页面。
+        cx.subscribe(&home_page, |this, _, destination: &Page, cx| {
+            this.select_page(*destination, Some(Page::Home), cx);
+        })
+        .detach();
+        cx.subscribe(&channel_page, |this, _, destination: &Page, cx| {
+            this.select_page(*destination, Some(Page::Channel), cx);
+        })
+        .detach();
+        cx.subscribe(&tasks_page, |this, _, destination: &Page, cx| {
+            this.select_page(*destination, Some(Page::Tasks), cx);
+        })
+        .detach();
+
         // 语言切换使所有缓存页面失效，但不重建页面、输入或任务。
         cx.observe_global::<crate::i18n::LocaleChanged>(|this, cx| {
             this.home_page.update(cx, |_, cx| cx.notify());
@@ -59,7 +92,7 @@ impl MainWindow {
         .detach();
 
         Self {
-            app_state,
+            page: Page::default(),
             home_page,
             tasks_page,
             tools_page,
@@ -69,64 +102,56 @@ impl MainWindow {
             capture_page,
         }
     }
+
+    fn select_page(&mut self, destination: Page, origin: Option<Page>, cx: &mut Context<Self>) {
+        if self.page.select(destination, origin) {
+            cx.notify();
+        }
+    }
 }
 
 impl Render for MainWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-
-        // 克隆 Entity handles 用于路由
-        let home_page = self.home_page.clone();
-        let tasks_page = self.tasks_page.clone();
-        let tools_page = self.tools_page.clone();
-        let settings_page = self.settings_page.clone();
-        let channel_page = self.channel_page.clone();
-        let recording_page = self.recording_page.clone();
-        let capture_page = self.capture_page.clone();
+        let content: AnyView = match self.page {
+            Page::Home => self.home_page.clone().into(),
+            Page::Recording => self.recording_page.clone().into(),
+            Page::Capture => self.capture_page.clone().into(),
+            Page::Channel => self.channel_page.clone().into(),
+            Page::Tasks => self.tasks_page.clone().into(),
+            Page::Tools => self.tools_page.clone().into(),
+            Page::Settings => self.settings_page.clone().into(),
+        };
 
         div()
             .flex()
             .flex_col()
             .size_full()
-            .bg(theme.background)
-            .child(
-                // 路由系统 - 使用 layout 方式
-                Routes::new().child(
-                    Route::new()
-                        .layout(AppLayout::new())
-                        .child(
-                            // 首页 - 下载页面 (index route) - 使用缓存的 Entity
-                            Route::new().index().element(home_page),
-                        )
-                        .child(
-                            // 任务页面 - 使用缓存的 Entity
-                            Route::new().path("tasks").element(tasks_page),
-                        )
-                        .child(
-                            // 嗅探页面 - 使用缓存的 Entity
-                            Route::new().path("capture").element(capture_page),
-                        )
-                        .child(
-                            // 频道页面 - 使用缓存的 Entity
-                            Route::new().path("channel").element(channel_page),
-                        )
-                        .child(
-                            // 工具管理页面 - 使用缓存的 Entity
-                            Route::new().path("tools").element(tools_page),
-                        )
-                        .child(
-                            // 录制页面 - 使用缓存的 Entity
-                            Route::new().path("record").element(recording_page),
-                        )
-                        .child(
-                            // 设置页面 - 使用缓存的 Entity
-                            Route::new().path("settings").element(settings_page),
-                        )
-                        .child(
-                            // 404 页面
-                            Route::new().path("{*not_match}").element(not_found_page()),
-                        ),
-                ),
-            )
+            .bg(cx.theme().background)
+            .child(AppLayout::new(
+                self.page,
+                content,
+                cx.listener(|this, page: &Page, _, cx| this.select_page(*page, None, cx)),
+            ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Page;
+
+    #[test]
+    fn download_completion_follows_only_the_visible_source_page() {
+        for origin in [Page::Home, Page::Channel] {
+            let mut page = origin;
+            assert!(page.select(Page::Recording, None));
+            assert!(!page.select(Page::Tasks, Some(origin)));
+            assert_eq!(page, Page::Recording);
+
+            assert!(page.select(origin, None));
+            assert!(page.select(Page::Tasks, Some(origin)));
+            assert_eq!(page, Page::Tasks);
+            assert!(page.select(Page::Home, Some(Page::Tasks)));
+            assert_eq!(page, Page::Home);
+        }
     }
 }

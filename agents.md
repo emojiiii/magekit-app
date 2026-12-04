@@ -20,9 +20,8 @@ MageKit 是一个基于 Rust 的跨平台桌面应用（GPUI），提供视频�
 | 技术               | 版本         | 用途                          |
 | ------------------ | ------------ | ----------------------------- |
 | **Rust**           | 2024 edition | 主要编程语言                  |
-| **GPUI**           | latest       | Zed 编辑器的 GUI 框架         |
-| **gpui-kit** | latest       | GPUI 组件库（按钮、输入框等） |
-| **gpui-router**    | 0.2.7        | 页面路由系统                  |
+| **GPUI Fast**      | 0.1.20       | GUI 框架                      |
+| **GPUI Kit**       | 0.12.0       | 侧栏、按钮和输入框等组件       |
 | **yt-dlp**         | 外部工具     | 视频下载核心                  |
 | **ffmpeg**         | 外部工具     | 视频/音频处理                 |
 | **tokio**          | 1.0          | 异步运行时                    |
@@ -32,7 +31,7 @@ MageKit 是一个基于 Rust 的跨平台桌面应用（GPUI），提供视频�
 
 | crate | 主要职责 |
 | --- | --- |
-| `magekit-app` | GPUI UI、路由、`AppState`；只做“调度与展示” |
+| `magekit-app` | GPUI UI、页面导航和 `AppState`，负责调度与展示 |
 | `magekit-shared` | 共享类型/配置/常量/路径工具（`AppConfig`、`TaskStatus`、`DownloadOptions` 等） |
 | `magekit-tool-manager` | 工具与任务统一管理层：队列/并发/持久化/事件广播 |
 | `magekit-download` | 下载执行层（直链/yt-dlp/ffmpeg/HLS-DASH），提供进度事件与取消能力 |
@@ -92,7 +91,7 @@ magekit-app/
 ## 关键入口（推荐阅读顺序）
 
 - `src/main.rs`：Application 初始化（日志、主题热加载、router、打开主窗口）
-- `src/ui/main_window.rs`：路由与页面缓存（home/tasks/tools/settings/channel/record/capture）
+- `src/ui/main_window.rs`：`Page` 枚举、GPUI Kit 侧栏导航和页面 `Entity` 缓存（home/tasks/tools/settings/channel/record/capture）
 - `src/app/state.rs`：`AppState`（Tokio runtime、`ToolManager`、配置、任务缓存、事件通道）
 - `src/app/download.rs` / `src/app/tools.rs` / `src/app/capture.rs`：GUI 调度包装（不承载核心业务）
 - `crates/tool_manager/src/task_manager.rs`：任务队列/并发/持久化/事件广播的核心实现

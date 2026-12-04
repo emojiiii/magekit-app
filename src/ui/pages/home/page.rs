@@ -1,12 +1,12 @@
 //! 首页主组件
 
 use crate::app::{AppState, DownloadVideoOptions};
+use crate::ui::main_window::Page;
 use gpui::*;
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::WindowExt;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
-use gpui_router::{use_location, use_navigate};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -305,6 +305,8 @@ pub struct HomePage {
     submitting: bool,
     thumbnail_loading: bool,
 }
+
+impl EventEmitter<Page> for HomePage {}
 
 impl HomePage {
     pub fn new(app_state: Arc<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -624,10 +626,7 @@ impl HomePage {
                             Notification::success(crate::i18n::tr("下载任务已添加")),
                             cx,
                         );
-                        // 离开首页后完成的请求不抢回用户的新导航。
-                        if use_location(cx).pathname.as_ref() == "/" {
-                            use_navigate(cx)("/tasks".into());
-                        }
+                        cx.emit(Page::Tasks);
                     }
                     Err(error) => {
                         window.push_notification(Notification::error(error.to_string()), cx)

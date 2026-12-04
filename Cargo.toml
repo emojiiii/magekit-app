@@ -29,7 +29,7 @@ uuid = { version = "1.0", features = ["v4", "serde"] }
 reqwest = { version = "0.12", features = ["json"] }
 url = "2.4"
 
-# Kit, MageKit and the vendored router share the published GPUI Fast backend.
+# Kit and MageKit share the published GPUI Fast backend.
 gpui = { package = "gpui-fast", version = "=0.1.20" }
 gpui-kit = { version = "=0.12.0", default-features = false, features = ["gpui-fast", "component", "assets", "x11"] }
 # GPUI Fast 0.1.20 shares its HTTP trait with this snapshot's Reqwest adapter.
@@ -69,7 +69,6 @@ live_recorder = { path = "crates/live_recorder" }
 # GPUI dependencies
 gpui = { workspace = true }
 gpui-kit = { workspace = true }
-gpui-router = "0.2.7"
 
 # 异步运行时
 tokio = { workspace = true }
@@ -140,6 +139,3 @@ resvg = { opt-level = 3 }
 harfrust = { opt-level = 3 }
 taffy = { opt-level = 3 }
 ttf-parser = { opt-level = 3 }
-
-[patch.crates-io]
-gpui-router = { path = "vendor/gpui-router" }

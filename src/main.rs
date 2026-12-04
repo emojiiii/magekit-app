@@ -7,7 +7,6 @@
 use anyhow::Result;
 use gpui::*;
 use gpui_kit::component::TitleBar;
-use gpui_router::init as router_init;
 use std::{path::PathBuf, sync::Arc};
 use tracing_subscriber::{
     Layer,
@@ -96,9 +95,6 @@ fn main() -> Result<()> {
                 tracing::warn!("⚠️ 无法加载主题目录: {}", err);
             }
         }
-
-        // 初始化路由系统
-        router_init(cx);
 
         // 创建应用状态（同步初始化Tool Manager）
         let app_state = match AppState::new_sync() {

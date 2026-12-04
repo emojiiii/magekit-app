@@ -3,7 +3,7 @@
 //! 提供带有侧边栏导航的应用主布局
 
 use crate::app::GlobalAppState;
-use crate::ui::pages::{HomePage, RecordingPage, SettingsPage, ToolsPage};
+use crate::ui::main_window::Page;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_kit::component::TitleBar;
@@ -13,103 +13,32 @@ use gpui_kit::component::sidebar::{
     Sidebar, SidebarHeader, SidebarItem, SidebarMenu, SidebarMenuItem,
 };
 use gpui_kit::component::*;
-use gpui_router::{NavLink, Outlet, use_location, use_navigate};
 use magekit_shared::types::{Theme as AppTheme, ThemeConfig, ThemeMode};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static SIDEBAR_MANUALLY_COLLAPSED: AtomicBool = AtomicBool::new(false);
 
-// ============================================================================
-// 页面包装器组件
-// 这些组件使用 RenderOnce 在路由渲染时创建 Entity
-// ============================================================================
+type PageClick = dyn Fn(&Page, &mut Window, &mut App);
 
-/// 首页包装器 - 创建 HomePage Entity
 #[derive(IntoElement)]
-pub struct HomePageWrapper;
-
-impl RenderOnce for HomePageWrapper {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let app_state = cx.global::<GlobalAppState>().0.clone();
-        cx.new(|cx| HomePage::new(app_state, window, cx))
-    }
-}
-
-/// 工具页包装器 - 创建 ToolsPage Entity
-#[derive(IntoElement)]
-pub struct ToolsPageWrapper;
-
-impl RenderOnce for ToolsPageWrapper {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let app_state = cx.global::<GlobalAppState>().0.clone();
-        cx.new(|cx| ToolsPage::new(app_state, window, cx))
-    }
-}
-
-/// 设置页包装器 - 创建 SettingsPage Entity
-#[derive(IntoElement)]
-pub struct SettingsPageWrapper;
-
-impl RenderOnce for SettingsPageWrapper {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let app_state = cx.global::<GlobalAppState>().0.clone();
-        cx.new(|cx| SettingsPage::new(app_state, window, cx))
-    }
-}
-
-/// 创建首页包装器
-pub fn stateful_home_page() -> impl IntoElement {
-    HomePageWrapper
-}
-
-/// 创建工具页包装器
-pub fn stateful_tools_page() -> impl IntoElement {
-    ToolsPageWrapper
-}
-
-/// 创建设置页包装器
-pub fn stateful_settings_page() -> impl IntoElement {
-    SettingsPageWrapper
-}
-
-/// 录制页包装器 - 创建 RecordingPage Entity
-#[derive(IntoElement)]
-pub struct RecordingPageWrapper;
-
-impl RenderOnce for RecordingPageWrapper {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let app_state = cx.global::<GlobalAppState>().0.clone();
-        cx.new(|cx| RecordingPage::new(app_state, window, cx))
-    }
-}
-
-/// 创建录制页包装器
-pub fn stateful_recording_page() -> impl IntoElement {
-    RecordingPageWrapper
-}
-
-/// 应用布局结构体 - 必须实现 Layout trait
-#[derive(IntoElement)]
-pub struct AppLayout {
-    /// Outlet 用于渲染子路由内容
-    outlet: Outlet,
+pub(super) struct AppLayout {
+    active_page: Page,
+    content: AnyView,
+    on_navigate: Rc<PageClick>,
 }
 
 impl AppLayout {
-    pub fn new() -> Self {
+    pub(super) fn new(
+        active_page: Page,
+        content: AnyView,
+        on_navigate: impl Fn(&Page, &mut Window, &mut App) + 'static,
+    ) -> Self {
         Self {
-            outlet: Outlet::new(),
+            active_page,
+            content,
+            on_navigate: Rc::new(on_navigate),
         }
-    }
-}
-
-impl gpui_router::Layout for AppLayout {
-    fn outlet(&mut self, element: AnyElement) {
-        self.outlet = element.into();
-    }
-
-    fn render_layout(self: Box<Self>, window: &mut Window, cx: &mut App) -> AnyElement {
-        RenderOnce::render(*self, window, cx).into_any_element()
     }
 }
 
@@ -118,9 +47,6 @@ impl RenderOnce for AppLayout {
         // 从主题获取颜色
         let content_bg = cx.theme().background;
 
-        // 获取当前路由用于高亮激活状态
-        let location = use_location(cx);
-        let current_path = location.pathname.clone();
         // 参考 gpui-component 文档的 Responsive Sidebar：窗口变窄时自动进入“紧凑”状态
         let window_width = window.bounds().size.width;
         let is_mobile = window_width < px(960.0);
@@ -130,21 +56,17 @@ impl RenderOnce for AppLayout {
         let sidebar = {
             let app_state = cx.global::<GlobalAppState>().0.clone();
 
-            let item =
-                |path: &'static str, label: &'static str, icon: gpui_kit::assets::IconName| {
-                    let is_active = current_path == path;
-                    SidebarMenuItem::new(label)
-                        .icon(icon)
-                        .active(is_active)
-                        .when(is_active, |item| {
-                            item.border_l_2().border_color(cx.theme().primary)
-                        })
-                        .on_click(move |_, window, cx| {
-                            let mut navigate = use_navigate(cx);
-                            navigate(path.into());
-                            window.refresh();
-                        })
-                };
+            let item = |page, label: &'static str, icon: gpui_kit::assets::IconName| {
+                let is_active = self.active_page == page;
+                let on_navigate = self.on_navigate.clone();
+                SidebarMenuItem::new(label)
+                    .icon(icon)
+                    .active(is_active)
+                    .when(is_active, |item| {
+                        item.border_l_2().border_color(cx.theme().primary)
+                    })
+                    .on_click(move |_, window, cx| on_navigate(&page, window, cx))
+            };
 
             let theme_toggle_icon = if cx.theme().mode.is_dark() {
                 IconName::Sun
@@ -186,22 +108,22 @@ impl RenderOnce for AppLayout {
                 .child(
                     SidebarMenu::new()
                         .child(item(
-                            "/",
+                            Page::Home,
                             crate::i18n::tr("视频下载"),
                             gpui_kit::assets::IconName::Download,
                         ))
                         .child(item(
-                            "/record",
+                            Page::Recording,
                             crate::i18n::tr("直播录制"),
                             gpui_kit::assets::IconName::Radio,
                         ))
                         .child(item(
-                            "/capture",
+                            Page::Capture,
                             crate::i18n::tr("资源嗅探"),
                             gpui_kit::assets::IconName::ScanLine,
                         ))
                         .child(item(
-                            "/channel",
+                            Page::Channel,
                             crate::i18n::tr("频道下载"),
                             gpui_kit::assets::IconName::PanelsTopLeft,
                         )),
@@ -210,12 +132,12 @@ impl RenderOnce for AppLayout {
                     SidebarMenu::new()
                         .mt_5()
                         .child(item(
-                            "/tasks",
+                            Page::Tasks,
                             crate::i18n::tr("下载任务"),
                             gpui_kit::assets::IconName::FolderDown,
                         ))
                         .child(item(
-                            "/tools",
+                            Page::Tools,
                             crate::i18n::tr("工具管理"),
                             gpui_kit::assets::IconName::BriefcaseBusiness,
                         )),
@@ -225,7 +147,7 @@ impl RenderOnce for AppLayout {
                         .collapsed(collapsed)
                         .w_full()
                         .child(item(
-                            "/settings",
+                            Page::Settings,
                             crate::i18n::tr("设置"),
                             gpui_kit::assets::IconName::Settings2,
                         ))
@@ -335,7 +257,7 @@ impl RenderOnce for AppLayout {
                     .overflow_hidden()
                     .child(sidebar)
                     .child(
-                        // 内容区域 - Outlet 用于渲染子路由
+                        // 当前页面由主窗口提供。
                         div()
                             .id("main-content-area")
                             .flex_1()
@@ -348,7 +270,7 @@ impl RenderOnce for AppLayout {
                                     .flex_1()
                                     .min_h_0()
                                     .overflow_hidden()
-                                    .child(self.outlet),
+                                    .child(self.content),
                             ),
                     ),
             )
@@ -625,153 +547,6 @@ fn render_checkbox_option(label: &str, checked: bool) -> impl IntoElement {
                 .text_sm()
                 .text_color(rgb(0xa1a1aa))
                 .child(label.to_string()),
-        )
-}
-
-/// 任务页面
-pub fn tasks_page() -> impl IntoElement {
-    div()
-        .flex()
-        .flex_col()
-        .size_full()
-        .p(px(24.0))
-        .gap(px(24.0))
-        .child(
-            // 页面标题
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .child(
-                            div()
-                                .text_2xl()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(0xfafafa))
-                                .child(crate::i18n::tr("下载任务")),
-                        )
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(rgb(0xa1a1aa))
-                                .child(crate::i18n::tr("管理所有下载任务")),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(8.0))
-                        .child(
-                            Button::new("refresh")
-                                .ghost()
-                                .small()
-                                .label(crate::i18n::tr("刷新")),
-                        )
-                        .child(
-                            Button::new("clear")
-                                .ghost()
-                                .small()
-                                .label(crate::i18n::tr("清除已完成")),
-                        ),
-                ),
-        )
-        .child(
-            // 任务统计
-            div()
-                .flex()
-                .gap(px(16.0))
-                .child(render_stat_card(
-                    crate::i18n::tr("进行中"),
-                    "0",
-                    "🔄",
-                    rgb(0x3b82f6).into(),
-                ))
-                .child(render_stat_card(
-                    crate::i18n::tr("已完成"),
-                    "0",
-                    "✅",
-                    rgb(0x22c55e).into(),
-                ))
-                .child(render_stat_card(
-                    crate::i18n::tr("失败"),
-                    "0",
-                    "❌",
-                    rgb(0xef4444).into(),
-                ))
-                .child(render_stat_card(
-                    crate::i18n::tr("等待中"),
-                    "0",
-                    "⏳",
-                    rgb(0xeab308).into(),
-                )),
-        )
-        .child(
-            // 空状态
-            div()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(16.0))
-                .child(div().text_3xl().child("📭"))
-                .child(
-                    div()
-                        .text_lg()
-                        .text_color(rgb(0xa1a1aa))
-                        .child(crate::i18n::tr("暂无下载任务")),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(0x71717a))
-                        .child(crate::i18n::tr("在下载页面添加视频链接开始下载")),
-                )
-                .child(
-                    NavLink::new().to("/").child(
-                        Button::new("go-download")
-                            .primary()
-                            .label(crate::i18n::tr("去下载")),
-                    ),
-                ),
-        )
-}
-
-/// 渲染统计卡片
-fn render_stat_card(
-    label: &'static str,
-    value: &'static str,
-    icon: &'static str,
-    color: Hsla,
-) -> impl IntoElement {
-    div()
-        .flex_1()
-        .flex()
-        .flex_col()
-        .gap(px(8.0))
-        .p(px(16.0))
-        .bg(rgb(0x18181b))
-        .border_1()
-        .border_color(rgb(0x3f3f46))
-        .rounded(px(12.0))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(div().text_lg().child(icon))
-                .child(div().text_sm().text_color(rgb(0xa1a1aa)).child(label)),
-        )
-        .child(
-            div()
-                .text_2xl()
-                .font_weight(FontWeight::BOLD)
-                .text_color(color)
-                .child(value),
         )
 }
 
@@ -1168,37 +943,5 @@ fn render_settings_item(
                 .gap(px(8.0))
                 .child(div().text_sm().text_color(rgb(0xfafafa)).child(value))
                 .child(div().text_xs().text_color(rgb(0x71717a)).child(">")),
-        )
-}
-
-/// 404 页面
-pub fn not_found_page() -> impl IntoElement {
-    div()
-        .flex()
-        .flex_col()
-        .size_full()
-        .items_center()
-        .justify_center()
-        .gap(px(16.0))
-        .child(div().text_3xl().child("🔍"))
-        .child(
-            div()
-                .text_2xl()
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgb(0xfafafa))
-                .child(crate::i18n::tr("页面未找到")),
-        )
-        .child(
-            div()
-                .text_sm()
-                .text_color(rgb(0xa1a1aa))
-                .child(crate::i18n::tr("请检查URL是否正确")),
-        )
-        .child(
-            NavLink::new().to("/").child(
-                Button::new("go-home")
-                    .primary()
-                    .label(crate::i18n::tr("返回首页")),
-            ),
         )
 }

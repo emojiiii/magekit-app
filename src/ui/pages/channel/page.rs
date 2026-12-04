@@ -3,6 +3,7 @@
 mod new_videos;
 
 use crate::app::AppState;
+use crate::ui::main_window::Page;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_kit::component::WindowExt;
@@ -20,7 +21,6 @@ use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, IconName, Sizable, VirtualListScrollHandle, v_virtual_list,
 };
-use gpui_router::{use_location, use_navigate};
 use magekit_shared::{ChannelInfo, ChannelTab, ChannelTabType, ChannelVideoEntry};
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -193,6 +193,8 @@ fn youtube_channel_base_url(url: &str) -> String {
 fn youtube_tab_url(base_url: &str, tab: &str) -> String {
     format!("{}/{}", youtube_channel_base_url(base_url), tab)
 }
+
+impl EventEmitter<Page> for ChannelPage {}
 
 impl ChannelPage {
     pub fn new(app_state: Arc<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -998,9 +1000,7 @@ impl ChannelPage {
                                 crate::i18n::format("无法保存配置：{}", &[error.to_string()]);
                             window.push_notification(Notification::warning(&message), cx);
                         }
-                        if use_location(cx).pathname.as_ref() == "/channel" {
-                            use_navigate(cx)("/tasks".into());
-                        }
+                        cx.emit(Page::Tasks);
                     }
                     Err(error) => window.push_notification(
                         Notification::error(crate::i18n::format(

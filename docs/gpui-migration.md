@@ -3,14 +3,11 @@
 ## Dependency identity and reproducibility
 
 MageKit pins GPUI Fast 0.1.20 and GPUI Kit 0.12.0 from crates.io. Kit enables
-the Fast backend with the component, asset, and X11 features. The app and
-its vendored router use the same `gpui-fast` package, and the HTTP adapter
+the Fast backend with the component, asset, and X11 features. The HTTP adapter
 shares Fast's pinned HTTP trait package. [GPUI Fast release notes](https://github.com/longbridge/gpui-fast/releases/tag/v0.1.20),
 [GPUI Kit release notes](https://github.com/longbridge/gpui-kit/releases/tag/v0.12.0).
 
-Build and test with `--locked`. Update Fast, Kit, the router's Fast dependency,
-and the matching HTTP adapter together. The router's local compatibility
-patch is described in `vendor/gpui-router/PATCHES.md`.
+Build and test with `--locked`. Update Fast, Kit, and the matching HTTP adapter together.
 
 Use Rust 1.100 or later. GPUI Fast's macros use the string trimming API
 stabilized in that release. [Rust 1.100 release notes](https://blog.rust-lang.org/2026/11/12/Rust-1.100.0/).
@@ -19,6 +16,11 @@ stabilized in that release. [Rust 1.100 release notes](https://blog.rust-lang.or
 installs the Base Root that owns dialogs and notifications. Use `Theme::update`
 to synchronize Base and Component theme tokens. MageKit supplies the Windows
 manifest with per-monitor DPI awareness and Common Controls v6.
+
+The GPUI Kit sidebar selects a `Page` in `MainWindow`. The window renders the
+selected page from its existing set of page entities, so switching pages keeps
+input and background work alive. Download completion switches to the task list
+when the originating page is still selected.
 
 ## Language
 
