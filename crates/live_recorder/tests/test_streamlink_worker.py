@@ -12,6 +12,7 @@ import tempfile
 import textwrap
 import time
 import unittest
+from unittest.mock import Mock, patch
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -35,9 +36,10 @@ class ContractTests(unittest.TestCase):
         self.assertFalse(worker.matching_domain("sooplive.co.kr.evil.test", "sooplive.co.kr"))
         self.assertFalse(worker.matching_domain("evilsooplive.co.kr", "sooplive.co.kr"))
 
-    def test_soop_credentials_cannot_cross_regions(self):
+    def test_soop_aliases_follow_the_auth_domain_within_soop(self):
         self.assertEqual(worker.cookie_scope("play.sooplive.co.kr", "sooplive"), "sooplive.co.kr")
-        self.assertIsNone(worker.cookie_scope("play.sooplive.com", "sooplive"))
+        self.assertEqual(worker.cookie_scope("play.sooplive.com", "sooplive"), "sooplive.com")
+        self.assertIsNone(worker.cookie_scope("play.sooplive.com.invalid", "sooplive"))
         self.assertIsNone(worker.cookie_scope("play.sooplive.co.kr", "sooplive.com"))
         self.assertEqual(worker.cookie_scope("play.sooplive.com", "sooplive.com"), "sooplive.com")
 
@@ -47,6 +49,19 @@ class ContractTests(unittest.TestCase):
 
     def test_cookie_newlines_rejected_and_equals_preserved(self):
         self.assertEqual(list(worker.cookie_pairs("token=a=b==; broken; bad name=x; x=a\r\nb")), [("token", "a=b==")])
+
+    def test_hls_segments_stream_while_downloading_only_for_soop(self):
+        for name, url in (("soop", "https://play.sooplive.com/streamer"),
+                          ("twitch", "https://www.twitch.tv/streamer")):
+            with self.subTest(plugin=name):
+                session = Mock()
+                session.resolve_url.return_value = (name, Mock(), url)
+                with patch.object(worker, "make_session", return_value=session):
+                    worker.resolve({"url": url})
+                if name == "soop":
+                    session.set_option.assert_called_once_with("hls-segment-stream-data", True)
+                else:
+                    session.set_option.assert_not_called()
 
     def test_quality_selection_and_fallback(self):
         low, high, best = object(), object(), object()
@@ -65,9 +80,8 @@ class ContractTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             worker.mux_args("ffmpeg", "x.m3u8", "m3u8")
 
-    def test_worker_fits_windows_command_line(self):
-        args = [r"C:\Program Files\MageKit\python.exe", "-I", "-u", "-c", SOURCE.read_text()]
-        self.assertLess(len(subprocess.list2cmdline(args).encode("utf-16-le")) // 2, 30000)
+    def test_worker_reexecutes_the_script_by_path(self):
+        self.assertEqual(worker.worker_command(), [sys.executable, "-I", "-u", str(SOURCE)])
 
     def test_target_mapping_is_not_host_architecture(self):
         self.assertEqual(bundler.TARGETS["aarch64-apple-darwin"], "aarch64-apple-darwin")
@@ -98,6 +112,7 @@ class ContractTests(unittest.TestCase):
 class MediaPipelineTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.fixture = self.root / "fixture.ts"
         subprocess.run([shutil.which("ffmpeg"), "-hide_banner", "-loglevel", "error", "-f", "lavfi",
@@ -106,7 +121,15 @@ class MediaPipelineTests(unittest.TestCase):
                         str(self.fixture)], check=True, timeout=15)
         package = self.root / "streamlink"
         package.mkdir()
-        (package / "exceptions.py").write_text("class NoPluginError(Exception): pass\n")
+        self.worker_path = self.root / "worker.py"
+        self.worker_path.write_text(
+            f"import sys; sys.path.insert(0, {str(self.root)!r})\n" + SOURCE.read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        (package / "exceptions.py").write_text(
+            "class NoPluginError(Exception): pass\nclass NoStreamsError(Exception): pass\n",
+            encoding="utf-8",
+        )
         (package / "__init__.py").write_text(textwrap.dedent('''
             import io, time
             from pathlib import Path
@@ -127,7 +150,7 @@ class MediaPipelineTests(unittest.TestCase):
                     return io.BytesIO(data)
             class Plugin:
                 id, author, title = "room", "author", "title"
-                def __init__(self, *a): pass
+                def __init__(self, session, url, options): pass
                 def streams(self):
                     counter = ROOT / "counter"
                     number = int(counter.read_text()) + 1 if counter.exists() else 1
@@ -141,21 +164,23 @@ class MediaPipelineTests(unittest.TestCase):
                     return {"720p": stream, "best": stream, "worst": stream}
             class Streamlink:
                 def __init__(self, *a):
-                    self.http = SimpleNamespace(cookies=Jar(), headers={}, close=lambda: None)
+                    self.http = SimpleNamespace(cookies=Jar(), headers={}, timeout=10, close=lambda: None)
                 def set_option(self, *a): pass
-                def resolve_url(self, url, **kw): return "test", Plugin, url
+                def resolve_url(self, url, **kw):
+                    if url.startswith("https://play.sooplive.com/"):
+                        from .plugins.soop import Soop
+                        return "soop", Soop, url
+                    return "test", Plugin, url
         '''), encoding="utf-8")
 
-    def tearDown(self):
-        self.temp.cleanup()
-
-    def start_worker(self, **config):
-        source = "import sys; sys.path.insert(0, " + repr(str(self.root)) + ")\n" + SOURCE.read_text()
-        request = {"mode": "record", "url": "https://test.invalid/room", "cookies": [],
-                   "ffmpeg": shutil.which("ffmpeg"), "output": str(self.root / "output.mp4"),
-                   "config": {"format": "mp4", "quality": "Original", "headers": {},
-                              "retry_count": 2, "timeout": 20, **config}}
-        process = subprocess.Popen([sys.executable, "-I", "-u", "-c", source], stdin=subprocess.PIPE,
+    def start_worker(self, *, soop=False, format_name="mp4", **config):
+        url = "https://play.sooplive.com/room/123" if soop else "https://test.invalid/room"
+        request = {"mode": "record", "url": url, "cookies": [],
+                   "direct_ts": soop and format_name == "ts", "ffmpeg": shutil.which("ffmpeg"),
+                   "output": str(self.root / f"output.{format_name}"),
+                   "config": {"format": format_name, "quality": "Original", "headers": {},
+                              "retry_count": 2, "reconnect_delay": 1, "timeout": 20, **config}}
+        process = subprocess.Popen([sys.executable, "-I", "-u", str(self.worker_path)], stdin=subprocess.PIPE,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         process.stdin.write(json.dumps(request) + "\n")
         process.stdin.flush()
@@ -221,6 +246,70 @@ class MediaPipelineTests(unittest.TestCase):
         self.assertEqual((self.root / "counter").read_text(), "2")
         self.assertNotIn("SECRET_TOKEN", output)
         self.assertNotIn("do-not-leak", output)
+
+    def test_soop_original_reconnects_only_at_the_first_selected_preset(self):
+        plugins = self.root / "streamlink" / "plugins"
+        plugins.mkdir()
+        (plugins / "soop.py").write_text(textwrap.dedent('''
+            from .. import ROOT
+
+            class SoopHLSStream:
+                def __init__(self, session, url, params):
+                    self.media = (ROOT / "fixture.ts").read_bytes()
+                def open(self):
+                    return self
+                def read(self, size):
+                    if not self.media:
+                        raise OSError("simulated disconnect")
+                    chunk, self.media = self.media[:size], self.media[size:]
+                    return chunk
+                def close(self):
+                    pass
+
+            class Soop:
+                CHANNEL_RESULT_OK = 1
+                CHANNEL_LOGIN_REQUIRED = -6
+                STREAM_PASSWORD_PROTECTED = "Y"
+                match = {"channel": "room", "bno": "123"}
+
+                def __init__(self, session, url, options):
+                    self.session, self.url = session, url
+
+                def _get_channel_info(self, channel, broadcast):
+                    counter = ROOT / "counter"
+                    attempt = int(counter.read_text()) + 1 if counter.exists() else 1
+                    counter.write_text(str(attempt))
+                    original = {"name": "original", "label": "1080p"}
+                    lower = {"name": "sd", "label": "360p"}
+                    higher = {"name": "higher", "label": "2160p"}
+                    presets = {1: [original, lower], 2: [higher, original], 3: [lower]}[attempt]
+                    return 1, broadcast, "author", "title", "https://test.invalid", "cdn", "N", presets
+
+                def _get_hls_key(self, channel, room_id, quality, password):
+                    with (ROOT / "selected").open("a") as selected:
+                        selected.write(quality + "\\n")
+                    return 1, "fixture-aid"
+
+                def _get_stream_info(self, *args):
+                    return "https://test.invalid/live.m3u8"
+
+                def get_option(self, *args):
+                    return None
+        '''), encoding="utf-8")
+
+        for format_name in ("ts", "mp4"):
+            with self.subTest(format=format_name):
+                (self.root / "counter").unlink(missing_ok=True)
+                (self.root / "selected").unlink(missing_ok=True)
+                process = self.start_worker(soop=True, format_name=format_name, reconnect_delay=1)
+                events, _ = self.finish(process)
+                counter = self.root / "counter"
+                self.assertTrue(counter.is_file(), events)
+                self.assertEqual(counter.read_text(), "3")
+                self.assertEqual((self.root / "selected").read_text().splitlines(), ["original", "original"])
+                self.assertEqual(events[-1]["status"], "error", events)
+                self.assertIn("首次选中的清晰度暂不可用", events[-1]["message"])
+                self.assertGreater(events[-1]["size"], 0)
 
 
 if __name__ == "__main__":

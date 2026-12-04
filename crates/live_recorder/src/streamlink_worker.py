@@ -29,6 +29,10 @@ class SoopResolutionTimeout(Exception):
     pass
 
 
+class SoopQualityUnavailable(Exception):
+    pass
+
+
 def emit(**event):
     print(json.dumps(event, ensure_ascii=True), flush=True)
 
@@ -156,6 +160,8 @@ def resolve(request):
     name, cls, url = session.resolve_url(request["url"], follow_redirect=False)
     options = {}
     if name == "soop":
+        # SOOP 原画分片可能来不及整片下载，收到媒体数据就先交给录制流程。
+        session.set_option("hls-segment-stream-data", True)
         credentials = request.get("soop_credentials") or {}
         username = credentials.get("username")
         password = credentials.get("password")
@@ -263,7 +269,7 @@ def usable_prepared_soop_stream(hint, requested_quality, quality_offset):
     return prepared
 
 
-def soop_selected_stream(plugin, requested_quality, quality_offset=0, hint=None):
+def soop_selected_stream(plugin, requested_quality, quality_offset=0, hint=None, locked_preset=None):
     """Resolve only the requested SOOP quality instead of asking every preset for a key."""
     from streamlink.exceptions import NoStreamsError
     from streamlink.plugins.soop import SoopHLSStream
@@ -283,11 +289,12 @@ def soop_selected_stream(plugin, requested_quality, quality_offset=0, hint=None)
 
     try:
         channel = plugin.match["channel"]
-        cached = usable_soop_hint(plugin, hint)
+        # 重连时重新查询房态，确认首次选中的档位仍然可用。
+        cached = usable_soop_hint(plugin, hint) if locked_preset is None else None
         prepared = usable_prepared_soop_stream(cached, requested_quality, quality_offset)
         if prepared is not None:
             plugin.magekit_selected_quality = {
-                "name": prepared["name"][:64], "label": prepared["label"][:64],
+                "name": prepared["name"], "label": prepared["label"],
                 "cached_metadata": True, "prefetched": True,
             }
             return SoopHLSStream(
@@ -334,7 +341,12 @@ def soop_selected_stream(plugin, requested_quality, quality_offset=0, hint=None)
                 return None
 
         plugin.id, plugin.author, plugin.title = room_id, author, title
-        candidates = [item for item in presets if item.get("name") != "auto"]
+        candidates = [item for item in (presets or ()) if item.get("name") != "auto"]
+        if locked_preset is not None:
+            candidates = [item for item in candidates
+                          if [item["name"], item["label"]] == locked_preset]
+            if not candidates:
+                raise SoopQualityUnavailable()
         if not candidates:
             return None
 
@@ -394,7 +406,7 @@ def soop_selected_stream(plugin, requested_quality, quality_offset=0, hint=None)
             view_url = plugin._get_stream_info(rmd, cdn, room_id, item["name"])
             if view_url:
                 plugin.magekit_selected_quality = {
-                    "name": item["name"][:64], "label": item["label"][:64],
+                    "name": item["name"], "label": item["label"],
                     "cached_metadata": cached is not None,
                 }
                 if isinstance(aid, str) and aid:
@@ -406,6 +418,8 @@ def soop_selected_stream(plugin, requested_quality, quality_offset=0, hint=None)
                 return SoopHLSStream(plugin.session, view_url, params={"aid": aid})
         if broadcast_password == plugin.STREAM_PASSWORD_PROTECTED:
             raise SoopAuthError("SOOP 直播间需要额外的观看权限或直播密码")
+        if locked_preset is not None:
+            raise SoopQualityUnavailable()
         return None
     except SoopResolutionTimeout:
         raise
@@ -767,6 +781,8 @@ def classify(error):
         return AUTH, str(error)
     if isinstance(error, SoopResolutionTimeout):
         return TIMEOUT, "SOOP 直播授权解析超过 20 秒；请检查代理、网络或稍后重试"
+    if isinstance(error, SoopQualityUnavailable):
+        return FAILED, "SOOP 首次选中的清晰度暂不可用"
     if isinstance(error, NoPluginError):
         return UNSUPPORTED, "No Streamlink plugin matches this room URL"
     # Never return raw plugin errors: they can contain signed URLs or cookie values.
@@ -830,7 +846,7 @@ def pull(request):
         stage = "select"
         source_stream = (
             soop_selected_stream(plugin, quality, request.get("soop_quality_offset", 0),
-                                 request.get("soop_hint"))
+                                 request.get("soop_hint"), request.get("soop_preset"))
             if name == "soop"
             else choose_stream(plugin_streams(name, plugin), quality)
         )
@@ -908,6 +924,23 @@ def worker_command():
     return [sys.executable, "-I", "-u", str(Path(__file__).resolve())]
 
 
+def source_event(line, prefix):
+    if not line.startswith(prefix):
+        return None
+    try:
+        event = json.loads(line[len(prefix):])
+    except json.JSONDecodeError:
+        return None
+    return event if isinstance(event, dict) else None
+
+
+def source_quality_event(line):
+    event = source_event(line, "MAGEKIT_QUALITY:")
+    if event is not None and all(isinstance(event.get(key), str) for key in ("name", "label")):
+        return event
+    return None
+
+
 def mux_args(ffmpeg, output, format_name):
     formats = {"ts": "mpegts", "mp4": "mp4", "mkv": "matroska", "flv": "flv"}
     if format_name not in formats:
@@ -965,6 +998,8 @@ def record_direct_ts(request):
     last_report = started
     total_input = [0]
     selected_quality = [None]
+    locked_preset = None
+    want_best = config.get("quality", "Original") in ("Original", "Blue")
     source = None
     terminal, message = "completed", None
     completion_reason = "unknown"
@@ -1010,7 +1045,6 @@ def record_direct_ts(request):
                 progress("connecting")
                 attempt_input = total_input[0]
                 # 明确选原画时始终重试原画，不因首片慢而静默降档。
-                want_best = config.get("quality") in ("Original", "Blue")
                 quality_offset = 1 if total_input[0] == 0 and attempt > 0 and not want_best else 0
                 hint = request.get("soop_hint")
                 if attempt > 0 and isinstance(hint, dict):
@@ -1018,7 +1052,7 @@ def record_direct_ts(request):
                     hint.pop("prepared", None)
                 used_prepared = isinstance(hint, dict) and isinstance(hint.get("prepared"), dict)
                 request_pull = dict(request, mode="pull", soop_quality_offset=quality_offset,
-                                    soop_hint=hint)
+                                    soop_hint=hint, soop_preset=locked_preset)
                 stage = "start Streamlink source process"
                 source = command(
                     worker_command(),
@@ -1031,6 +1065,7 @@ def record_direct_ts(request):
                 source_stage = ["resolving", source_started]
                 source_messages = []
                 source_error = [None]
+                source_preset = [None]
 
                 def drain_source_errors():
                     try:
@@ -1038,28 +1073,17 @@ def record_direct_ts(request):
                             message = line.decode("utf-8", errors="replace").strip()
                             if message in ("MAGEKIT_STAGE:selected", "MAGEKIT_STAGE:opened"):
                                 source_stage[:] = [message.rsplit(":", 1)[-1], time.monotonic()]
-                            elif message.startswith("MAGEKIT_QUALITY:"):
-                                try:
-                                    quality_event = json.loads(message[len("MAGEKIT_QUALITY:"):])
-                                except (json.JSONDecodeError, ValueError):
-                                    continue
-                                if isinstance(quality_event, dict):
-                                    name = quality_event.get("name")
-                                    label = quality_event.get("label")
-                                    if isinstance(name, str) and isinstance(label, str):
-                                        cache_label = (
-                                            " [预热流]" if quality_event.get("prefetched")
-                                            else " [复用房态]" if quality_event.get("cached_metadata")
-                                            else ""
-                                        )
-                                        selected_quality[0] = f"{label[:64]} ({name[:64]}){cache_label}"
-                            elif message.startswith("MAGEKIT_ERROR:"):
-                                try:
-                                    event = json.loads(message[len("MAGEKIT_ERROR:"):])
-                                except (json.JSONDecodeError, ValueError):
-                                    continue
-                                if (isinstance(event, dict)
-                                        and event.get("code") in (AUTH, UNSUPPORTED, FAILED, TIMEOUT)
+                            elif quality_event := source_quality_event(message):
+                                name, label = quality_event["name"], quality_event["label"]
+                                source_preset[0] = [name, label]
+                                cache_label = (
+                                    " [预热流]" if quality_event.get("prefetched")
+                                    else " [复用房态]" if quality_event.get("cached_metadata")
+                                    else ""
+                                )
+                                selected_quality[0] = f"{label[:64]} ({name[:64]}){cache_label}"
+                            elif event := source_event(message, "MAGEKIT_ERROR:"):
+                                if (event.get("code") in (AUTH, UNSUPPORTED, FAILED, TIMEOUT)
                                         and len(source_messages) < 2):
                                     detail = event.get("message")
                                     if isinstance(detail, str):
@@ -1133,6 +1157,8 @@ def record_direct_ts(request):
                 # reading it. On Windows that close can block indefinitely if
                 # an orphaned FFmpeg child still holds the stderr write handle.
                 stderr_thread.join(timeout=1)
+                if want_best and locked_preset is None:
+                    locked_preset = source_preset[0]
                 source_message = " ".join(source_messages)
                 if not done.wait(5):
                     raise RuntimeError("Media stream pump failed to stop")
@@ -1255,6 +1281,8 @@ def record(request):
     last_size = 0
     last_report = started
     total_input = [0]
+    locked_preset = None
+    want_best = config.get("quality", "Original") in ("Original", "Blue")
     muxer = source = normalizer = None
     terminal, message = "completed", None
     maximum = config.get("max_duration")
@@ -1283,7 +1311,7 @@ def record(request):
             if maximum is not None and time.monotonic() - started >= maximum:
                 break
             progress("connecting")
-            request_pull = dict(request, mode="pull")
+            request_pull = dict(request, mode="pull", soop_preset=locked_preset)
             source = command(worker_command(),
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             source.stdin.write((json.dumps(request_pull) + "\n").encode())
@@ -1336,9 +1364,17 @@ def record(request):
             terminate(source)
             if source_stderr is not None:
                 try:
-                    source_message = source_stderr.read().decode("utf-8", errors="replace").strip()
+                    source_lines = source_stderr.read().decode("utf-8", errors="replace").splitlines()
                 except (OSError, ValueError):
-                    source_message = ""
+                    source_lines = []
+                for line in source_lines:
+                    if error_event := source_event(line, "MAGEKIT_ERROR:"):
+                        detail = error_event.get("message")
+                        if isinstance(detail, str):
+                            source_message = detail[:512]
+                    elif want_best and locked_preset is None:
+                        if quality_event := source_quality_event(line):
+                            locked_preset = [quality_event["name"], quality_event["label"]]
             # EOF from the source lets the normalizer and pump drain before another attempt.
             if not done.wait(5):
                 terminate(normalizer)
@@ -1357,7 +1393,9 @@ def record(request):
             if code in (AUTH, UNSUPPORTED, TIMEOUT):
                 raise RuntimeError(source_message or "Stream access/plugin error; check login permissions and plugin version")
             if attempt == retries:
-                raise RuntimeError(source_message or "Stream ended/stalled and the reconnect budget was exhausted")
+                terminal = "error"
+                message = source_message or "Stream ended/stalled and the reconnect budget was exhausted"
+                break
             # An EOF is not a byte-range resume. Resolve a fresh plugin/session on the next attempt.
             progress("connecting")
             until = time.monotonic() + (reconnect_delay if total_input[0] > 0
@@ -1374,7 +1412,7 @@ def record(request):
             raise RuntimeError("FFmpeg could not finalize the output in time")
         if code != 0 and total_input[0] > 0:
             raise RuntimeError("FFmpeg finalization failed; existing output is preserved")
-        if total_input[0] == 0 and terminal != "stopped":
+        if total_input[0] == 0 and terminal == "completed":
             raise RuntimeError("No media was recorded")
     except Exception as error:
         terminal = "error"

@@ -34,11 +34,12 @@ use live_recorder::{
 };
 use magekit_shared::types::{
     LiveRecordConfig, LiveRecordQuality, LiveRoomStatus, MonitoredRoom, RecordingTask,
+    RecordingTaskStatus,
 };
 use parking_lot::RwLock;
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -128,6 +129,14 @@ impl Default for RuntimeRoomState {
     }
 }
 
+impl RuntimeRoomState {
+    fn active_recording_task_mut(&mut self, task_id: Uuid) -> Option<&mut RecordingTask> {
+        self.current_task
+            .as_mut()
+            .filter(|task| self.is_recording && task.id == task_id)
+    }
+}
+
 /// 录制页面组件
 pub struct RecordingPage {
     app_state: Arc<AppState>,
@@ -193,6 +202,94 @@ impl Drop for CheckCycleGuard {
     }
 }
 
+fn recording_outcome(
+    config: &LiveRecordConfig,
+    input_path: &Path,
+    status: RecordStatus,
+) -> (RecordingTaskStatus, Option<PathBuf>) {
+    let has_media = std::fs::metadata(input_path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0);
+    let task_status = match status {
+        RecordStatus::Error(message) => RecordingTaskStatus::Failed(message),
+        RecordStatus::Completed if !has_media => {
+            RecordingTaskStatus::Failed(crate::i18n::tr("录制结束但未写入媒体数据").to_string())
+        }
+        RecordStatus::Stopped if !has_media => RecordingTaskStatus::Cancelled,
+        RecordStatus::Completed | RecordStatus::Stopped => RecordingTaskStatus::Completed,
+        _ => unreachable!("录制任务尚未结束"),
+    };
+
+    let target_ext = config.transcode_format.as_deref().unwrap_or("mp4");
+    let already_target = input_path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(target_ext));
+    let output = (config.auto_transcode && has_media && !already_target)
+        .then(|| input_path.with_extension(target_ext));
+    (task_status, output)
+}
+
+async fn remux_recording(
+    ffmpeg: &Path,
+    input_path: &Path,
+    output_path: &Path,
+) -> anyhow::Result<Option<std::io::Error>> {
+    let extension = output_path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .ok_or_else(|| anyhow::anyhow!("Invalid recording conversion format"))?;
+    let is_mp4 = extension.eq_ignore_ascii_case("mp4");
+    let parent = output_path.parent().expect("录制输出路径必须包含目录");
+    let temporary = tempfile::Builder::new()
+        .prefix(".magekit-remux-")
+        .suffix(&format!(".{extension}"))
+        .tempfile_in(parent)?
+        .into_temp_path();
+
+    let mut cmd = magekit_shared::create_tokio_command(ffmpeg);
+    cmd.args(["-hide_banner", "-loglevel", "warning", "-y", "-i"])
+        .arg(input_path)
+        .args(["-c", "copy", "-abort_on", "empty_output"]);
+    if is_mp4 {
+        cmd.args(["-bsf:a", "aac_adtstoasc", "-movflags", "+faststart"]);
+    }
+
+    let output = cmd.arg(&temporary).output().await?;
+    if !output.status.success() {
+        anyhow::bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
+    }
+
+    if is_mp4 {
+        // 流复制成功只代表写出了容器。先解码全部音视频，再发布成品。
+        let decoded = magekit_shared::create_tokio_command(ffmpeg)
+            .args(["-hide_banner", "-v", "error", "-xerror", "-nostdin", "-i"])
+            .arg(&temporary)
+            .args([
+                "-map",
+                "0:v?",
+                "-map",
+                "0:a?",
+                "-abort_on",
+                "empty_output+empty_output_stream",
+                "-f",
+                "null",
+                "-",
+            ])
+            .output()
+            .await?;
+        if !decoded.status.success() {
+            let error = String::from_utf8_lossy(&decoded.stderr).trim().to_owned();
+            anyhow::bail!(
+                "{}",
+                crate::i18n::format("MP4 播放校验失败，已保留原录制（{}）", &[error])
+            );
+        }
+    }
+
+    // 发布成功后才删除源文件，避免覆盖同名成品。
+    temporary.persist_noclobber(output_path)?;
+    Ok(tokio::fs::remove_file(input_path).await.err())
+}
+
 impl RecordingPage {
     fn push_toast(&mut self, level: ToastLevel, message: impl Into<String>) {
         self.pending_toasts.push((level, message.into()));
@@ -210,166 +307,91 @@ impl RecordingPage {
         magekit_shared::resolve_ffmpeg_path().or_else(|| which::which("ffmpeg").ok())
     }
 
-    fn transcode_target_path(&self, input_path: &PathBuf) -> Option<PathBuf> {
-        if !self.record_config.auto_transcode {
-            return None;
-        }
-
-        let target_ext = self
-            .record_config
-            .transcode_format
-            .as_deref()
-            .unwrap_or("mp4");
-
-        let input_ext = input_path
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
-
-        if input_ext.eq_ignore_ascii_case(target_ext) {
-            return None;
-        }
-
-        Some(input_path.with_extension(target_ext))
-    }
-
     fn start_transcode_in_background(
         &mut self,
         room_id: Uuid,
+        task_id: Uuid,
         input_path: PathBuf,
+        output_path: PathBuf,
+        completion_status: RecordingTaskStatus,
         cx: &mut Context<Self>,
     ) {
-        let output_path = match self.transcode_target_path(&input_path) {
-            Some(p) => p,
-            None => return,
+        let Some(ffmpeg) = self.resolve_ffmpeg_path() else {
+            self.push_toast(
+                ToastLevel::Warning,
+                crate::i18n::tr("未找到 ffmpeg，跳过自动转码"),
+            );
+            return;
         };
 
-        let ffmpeg = match self.resolve_ffmpeg_path() {
-            Some(p) => p,
-            None => {
-                self.push_toast(
-                    ToastLevel::Warning,
-                    crate::i18n::tr("未找到 ffmpeg，跳过自动转码"),
-                );
-                cx.notify();
-                return;
-            }
-        };
-
-        if let Some(state) = self.room_states.get_mut(&room_id) {
-            if let Some(ref mut task) = state.current_task {
-                task.status = magekit_shared::types::RecordingTaskStatus::Transcoding;
-            }
+        if let Some(task) = self
+            .room_states
+            .get_mut(&room_id)
+            .and_then(|state| state.current_task.as_mut())
+            .filter(|task| task.id == task_id)
+        {
+            task.status = RecordingTaskStatus::Transcoding;
         }
-        cx.notify();
+        let interrupted = matches!(&completion_status, RecordingTaskStatus::Failed(_));
+        self.push_toast(
+            ToastLevel::Info,
+            if interrupted {
+                crate::i18n::tr("录制中断，正在转封装已录内容")
+            } else {
+                crate::i18n::tr("录制已完成，后台转码中")
+            },
+        );
 
         let runtime = self.app_state.runtime.clone();
         cx.spawn(async move |this, cx| {
-            let ffmpeg = ffmpeg.clone();
-            let output_path_clone = output_path.clone();
-            let input_path_clone = input_path.clone();
-
+            let target = output_path.clone();
             let result = runtime
-                .spawn(async move {
-                    let mut cmd = magekit_shared::create_tokio_command(&ffmpeg);
-                    cmd.arg("-hide_banner")
-                        .arg("-loglevel")
-                        .arg("warning")
-                        .arg("-y")
-                        .arg("-i")
-                        .arg(&input_path_clone)
-                        .arg("-c")
-                        .arg("copy");
+                .spawn(async move { remux_recording(&ffmpeg, &input_path, &target).await })
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|result| result);
+            let _ = this.update(cx, move |page, cx| {
+                let task = page
+                    .room_states
+                    .get_mut(&room_id)
+                    .and_then(|state| state.current_task.as_mut())
+                    .filter(|task| task.id == task_id);
 
-                    let out_ext = output_path_clone
-                        .extension()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("");
-                    if out_ext.eq_ignore_ascii_case("mp4") {
-                        cmd.arg("-bsf:a").arg("aac_adtstoasc");
-                        cmd.arg("-movflags").arg("+faststart");
-                    }
-
-                    let output = cmd.arg(&output_path_clone).output().await?;
-
-                    let mut delete_error = None;
-                    if output.status.success() && input_path_clone != output_path_clone {
-                        if let Err(e) = tokio::fs::remove_file(&input_path_clone).await {
-                            delete_error = Some(e.to_string());
-                        }
-                    }
-
-                    Ok::<(std::process::Output, Option<String>), std::io::Error>((
-                        output,
-                        delete_error,
-                    ))
-                })
-                .await;
-
-            let _ = this.update(cx, |page, cx| {
                 match result {
-                    Ok(Ok((output, delete_error))) => {
-                        if output.status.success() {
-                            if let Some(state) = page.room_states.get_mut(&room_id) {
-                                if let Some(ref mut task) = state.current_task {
-                                    task.status =
-                                        magekit_shared::types::RecordingTaskStatus::Completed;
-                                    task.output_path = output_path.clone();
-                                }
-                            }
-                            if let Some(err) = delete_error {
-                                page.push_toast(
-                                    ToastLevel::Warning,
-                                    crate::i18n::format(
-                                        "已转码但清理源文件失败：{}",
-                                        &[format!("{}", err)],
-                                    ),
-                                );
-                            }
-                        } else {
-                            let stderr = String::from_utf8_lossy(&output.stderr);
+                    Ok(delete_error) => {
+                        if let Some(task) = task {
+                            task.output_path = output_path;
+                            task.status = if interrupted {
+                                completion_status
+                            } else {
+                                RecordingTaskStatus::Completed
+                            };
+                        }
+                        if interrupted {
                             page.push_toast(
-                                ToastLevel::Error,
+                                ToastLevel::Success,
+                                crate::i18n::tr("部分录制已转封装"),
+                            );
+                        }
+                        if let Some(error) = delete_error {
+                            page.push_toast(
+                                ToastLevel::Warning,
                                 crate::i18n::format(
-                                    "转码失败：{}",
-                                    &[format!("{}", stderr.trim())],
+                                    "已转码但清理源文件失败：{}",
+                                    &[error.to_string()],
                                 ),
                             );
-                            if let Some(state) = page.room_states.get_mut(&room_id) {
-                                if let Some(ref mut task) = state.current_task {
-                                    task.status =
-                                        magekit_shared::types::RecordingTaskStatus::Failed(
-                                            stderr.trim().to_string(),
-                                        );
-                                }
-                            }
                         }
                     }
-                    Ok(Err(e)) => {
+                    Err(error) => {
+                        let message = error.to_string();
+                        if let Some(task) = task {
+                            task.status = RecordingTaskStatus::Failed(message.clone());
+                        }
                         page.push_toast(
                             ToastLevel::Error,
-                            crate::i18n::format("启动 ffmpeg 失败：{}", &[format!("{}", e)]),
+                            crate::i18n::format("转码失败：{}", &[message]),
                         );
-                        if let Some(state) = page.room_states.get_mut(&room_id) {
-                            if let Some(ref mut task) = state.current_task {
-                                task.status = magekit_shared::types::RecordingTaskStatus::Failed(
-                                    e.to_string(),
-                                );
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        page.push_toast(
-                            ToastLevel::Error,
-                            crate::i18n::format("转码任务失败：{}", &[format!("{}", e)]),
-                        );
-                        if let Some(state) = page.room_states.get_mut(&room_id) {
-                            if let Some(ref mut task) = state.current_task {
-                                task.status = magekit_shared::types::RecordingTaskStatus::Failed(
-                                    e.to_string(),
-                                );
-                            }
-                        }
                     }
                 }
                 cx.notify();
@@ -1361,26 +1383,7 @@ impl RecordingPage {
                 Ok(Ok(handle)) => {
                     tracing::info!("✅ 录制任务已启动: {}", anchor_name);
                     let _ = this.update(cx, |this, cx| {
-                        let current = this.room_states.get(&room_id).is_some_and(|state| {
-                            state.is_recording
-                                && state
-                                    .current_task
-                                    .as_ref()
-                                    .is_some_and(|task| task.id == task_id)
-                        });
-                        if current {
-                            // 保存 handle 以便后续停止录制和获取进度。
-                            let handle = Arc::new(TokioMutex::new(handle));
-                            let handle_clone = handle.clone();
-                            if let Some(state) = this.room_states.get_mut(&room_id) {
-                                state.recording_handle = Some(handle);
-                            }
-                            this.start_progress_monitor(room_id, task_id, handle_clone, cx);
-                        } else {
-                            // 启动期间已停止或重开；丢弃旧 handle 会通知旧 worker 停止。
-                            tracing::info!("⏹️ 丢弃已过期的录制任务: room_id={}", room_id);
-                        }
-                        cx.notify();
+                        this.recording_started(room_id, task_id, handle, cx);
                     });
                 }
                 Ok(Err(e)) => {
@@ -1440,6 +1443,53 @@ impl RecordingPage {
         .detach();
     }
 
+    fn recording_started(
+        &mut self,
+        room_id: Uuid,
+        task_id: Uuid,
+        handle: RecordingHandle,
+        cx: &mut Context<Self>,
+    ) {
+        let input_path = handle.output_path().to_owned();
+        let handle = Arc::new(TokioMutex::new(handle));
+        if let Some(state) = self.room_states.get_mut(&room_id)
+            && let Some(task) = state.active_recording_task_mut(task_id)
+        {
+            task.output_path = input_path.clone();
+            state.recording_handle = Some(handle.clone());
+            self.start_progress_monitor(room_id, task_id, input_path, handle, cx);
+        } else {
+            // 连接期间已经停止或重开。等待旧进程退出，仍然处理它实际写出的文件。
+            self.stop_and_finalize_recording(room_id, task_id, input_path, handle, cx);
+        }
+        cx.notify();
+    }
+
+    fn stop_and_finalize_recording(
+        &self,
+        room_id: Uuid,
+        task_id: Uuid,
+        input_path: PathBuf,
+        handle: Arc<TokioMutex<RecordingHandle>>,
+        cx: &mut Context<Self>,
+    ) {
+        let runtime = self.app_state.runtime.clone();
+        cx.spawn(async move |this, cx| {
+            let status = match runtime
+                .spawn(async move { handle.lock().await.stop().await })
+                .await
+            {
+                Ok(Ok(())) => RecordStatus::Stopped,
+                Ok(Err(error)) => RecordStatus::Error(error.to_string()),
+                Err(error) => RecordStatus::Error(error.to_string()),
+            };
+            let _ = this.update(cx, |page, cx| {
+                page.finalize_recording(room_id, task_id, input_path, status, cx);
+            });
+        })
+        .detach();
+    }
+
     /// 停止录制
     fn stop_recording(&mut self, room_id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         let anchor_name = self
@@ -1454,238 +1504,82 @@ impl RecordingPage {
             anchor_name
         );
 
-        let (handle, output_path, task_id) = if let Some(state) = self.room_states.get_mut(&room_id)
-        {
+        if let Some(state) = self.room_states.get_mut(&room_id) {
             state.is_recording = false;
-            let output_path = state.current_task.as_ref().map(|t| t.output_path.clone());
-            let task_id = state.current_task.as_ref().map(|t| t.id);
-            (state.recording_handle.take(), output_path, task_id)
-        } else {
-            (None, None, None)
-        };
-
-        if let Some(handle) = handle {
-            let runtime = self.app_state.runtime.clone();
-            let anchor_name_for_toast = anchor_name.clone();
-            let output_path_for_toast = output_path.clone();
-
-            cx.spawn(async move |this, cx| {
-                let stop_result = runtime
-                    .spawn(async move {
-                        let mut h = handle.lock().await;
-                        h.stop().await
-                    })
-                    .await;
-
-                match stop_result {
-                    Ok(Ok(_)) => {
-                        let _ = this.update(cx, move |page, cx| {
-                            if !page.room_states.get(&room_id).is_some_and(|state| {
-                                task_id.is_some_and(|id| {
-                                    state
-                                        .current_task
-                                        .as_ref()
-                                        .is_some_and(|task| task.id == id)
-                                })
-                            }) {
-                                return;
-                            }
-                            if let Some(input_path) = output_path_for_toast {
-                                let recorded_bytes =
-                                    std::fs::metadata(&input_path).map(|m| m.len()).unwrap_or(0);
-
-                                if recorded_bytes == 0 {
-                                    tracing::error!(
-                                        "❌ 录制已停止但没有媒体数据: room_id={}",
-                                        room_id
-                                    );
-                                    page.push_toast(
-                                        ToastLevel::Error,
-                                        crate::i18n::format(
-                                            "录制已停止但未写入任何数据：{}",
-                                            &[format!("{}", anchor_name_for_toast)],
-                                        ),
-                                    );
-                                    if let Some(state) = page.room_states.get_mut(&room_id) {
-                                        state.last_error =
-                                            Some(crate::i18n::tr("未写入任何数据").to_string());
-                                        if let Some(ref mut task) = state.current_task {
-                                            task.status =
-                                                magekit_shared::types::RecordingTaskStatus::Failed(
-                                                    crate::i18n::tr("未写入任何数据").to_string(),
-                                                );
-                                        }
-                                    }
-                                    cx.notify();
-                                    return;
-                                }
-
-                                if page.transcode_target_path(&input_path).is_some() {
-                                    page.push_toast(
-                                        ToastLevel::Info,
-                                        crate::i18n::format(
-                                            "录制已停止，后台转码中：{}",
-                                            &[format!("{}", anchor_name_for_toast)],
-                                        ),
-                                    );
-                                    page.start_transcode_in_background(room_id, input_path, cx);
-                                } else if let Some(state) = page.room_states.get_mut(&room_id) {
-                                    state.last_error = None;
-                                    if let Some(ref mut task) = state.current_task {
-                                        task.status =
-                                            magekit_shared::types::RecordingTaskStatus::Completed;
-                                    }
-                                    page.push_toast(
-                                        ToastLevel::Success,
-                                        crate::i18n::format(
-                                            "录制已停止：{}",
-                                            &[format!("{}", anchor_name_for_toast)],
-                                        ),
-                                    );
-                                }
-                            }
-
-                            cx.notify();
-                        });
-                    }
-                    Ok(Err(e)) => {
-                        let err = e.to_string();
-                        tracing::error!("❌ 停止录制失败: room_id={} error={}", room_id, err);
-                        let _ = this.update(cx, move |page, cx| {
-                            if !page.room_states.get(&room_id).is_some_and(|state| {
-                                task_id.is_some_and(|id| {
-                                    state
-                                        .current_task
-                                        .as_ref()
-                                        .is_some_and(|task| task.id == id)
-                                })
-                            }) {
-                                return;
-                            }
-                            page.push_toast(
-                                ToastLevel::Error,
-                                crate::i18n::format(
-                                    "停止录制失败：{}（{}）",
-                                    &[format!("{}", anchor_name_for_toast), format!("{}", err)],
-                                ),
-                            );
-                            if let Some(state) = page.room_states.get_mut(&room_id) {
-                                state.last_error = Some(err.clone());
-                                if let Some(ref mut task) = state.current_task {
-                                    task.status =
-                                        magekit_shared::types::RecordingTaskStatus::Failed(err);
-                                }
-                            }
-                            cx.notify();
-                        });
-                    }
-                    Err(e) => {
-                        let err = e.to_string();
-                        tracing::error!("❌ 停止录制任务失败: room_id={} error={}", room_id, err);
-                        let _ = this.update(cx, move |page, cx| {
-                            if !page.room_states.get(&room_id).is_some_and(|state| {
-                                task_id.is_some_and(|id| {
-                                    state
-                                        .current_task
-                                        .as_ref()
-                                        .is_some_and(|task| task.id == id)
-                                })
-                            }) {
-                                return;
-                            }
-                            page.push_toast(
-                                ToastLevel::Error,
-                                crate::i18n::format(
-                                    "停止录制任务失败：{}（{}）",
-                                    &[format!("{}", anchor_name_for_toast), format!("{}", err)],
-                                ),
-                            );
-                            if let Some(state) = page.room_states.get_mut(&room_id) {
-                                state.last_error = Some(err.clone());
-                                if let Some(ref mut task) = state.current_task {
-                                    task.status =
-                                        magekit_shared::types::RecordingTaskStatus::Failed(err);
-                                }
-                            }
-                            cx.notify();
-                        });
-                    }
-                }
-            })
-            .detach();
+            if let Some(handle) = state.recording_handle.take() {
+                let task = state.current_task.as_ref().expect("录制句柄必须关联任务");
+                let task_id = task.id;
+                let input_path = task.output_path.clone();
+                self.stop_and_finalize_recording(room_id, task_id, input_path, handle, cx);
+            }
         }
 
         window.push_notification(
-            Notification::info(&crate::i18n::format(
-                "正在停止录制：{}",
-                &[format!("{}", anchor_name)],
-            )),
+            Notification::info(&crate::i18n::format("正在停止录制：{}", &[anchor_name])),
             cx,
         );
         cx.notify();
     }
 
-    /// 将 worker 的最终状态同步到录制页，不能把进度通道关闭误判为成功。
-    fn finalize_monitored_recording(
+    fn finalize_recording(
         &mut self,
         room_id: Uuid,
+        task_id: Uuid,
+        input_path: PathBuf,
         status: RecordStatus,
-        error: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let mut error = error.or_else(|| match &status {
-            RecordStatus::Error(message) => Some(message.clone()),
+        let stopped = matches!(&status, RecordStatus::Stopped);
+        let (completion_status, output_path) =
+            recording_outcome(&self.record_config, &input_path, status);
+        let error = match &completion_status {
+            RecordingTaskStatus::Failed(error) => Some(error),
             _ => None,
-        });
-        let completed = matches!(&status, RecordStatus::Completed | RecordStatus::Stopped);
-        let input_path = self.room_states.get(&room_id).and_then(|state| {
-            state
+        };
+        if let Some(state) = self.room_states.get_mut(&room_id)
+            && let Some(task) = state
                 .current_task
-                .as_ref()
-                .map(|task| task.output_path.clone())
-        });
-        if error.is_none()
-            && completed
-            && input_path.as_ref().is_some_and(|path| {
-                std::fs::metadata(path)
-                    .map(|metadata| metadata.len() == 0)
-                    .unwrap_or(true)
-            })
+                .as_mut()
+                .filter(|task| task.id == task_id)
         {
-            error = Some(crate::i18n::tr("录制结束但未写入媒体数据").to_string());
-        }
-
-        if let Some(state) = self.room_states.get_mut(&room_id) {
             state.is_recording = false;
             state.recording_handle = None;
-            state.last_error = error.clone();
-            if let Some(task) = state.current_task.as_mut() {
-                task.status = match error.as_ref() {
-                    Some(message) => {
-                        magekit_shared::types::RecordingTaskStatus::Failed(message.clone())
-                    }
-                    None if matches!(&status, RecordStatus::Stopped) => {
-                        magekit_shared::types::RecordingTaskStatus::Cancelled
-                    }
-                    None => magekit_shared::types::RecordingTaskStatus::Completed,
-                };
-            }
+            state.last_error = error.cloned();
+            task.status = completion_status.clone();
         }
 
         if let Some(message) = error {
             tracing::error!("❌ 录制失败: room_id={} error={}", room_id, message);
             self.push_toast(
                 ToastLevel::Error,
-                crate::i18n::format("录制失败：{}", &[format!("{}", message)]),
+                crate::i18n::format("录制失败：{}", &[message.clone()]),
             );
-        } else if completed
-            && let Some(input_path) = input_path
-            && self.transcode_target_path(&input_path).is_some()
+        } else if stopped
+            && completion_status == RecordingTaskStatus::Completed
+            && output_path.is_none()
         {
-            self.push_toast(ToastLevel::Info, crate::i18n::tr("录制已完成，后台转码中"));
-            self.start_transcode_in_background(room_id, input_path, cx);
+            let anchor_name = self
+                .monitored_rooms
+                .iter()
+                .find(|room| room.id == room_id)
+                .map(|room| room.anchor_name.clone())
+                .unwrap_or_default();
+            self.push_toast(
+                ToastLevel::Success,
+                crate::i18n::format("录制已停止：{}", &[anchor_name]),
+            );
         }
 
+        if let Some(output_path) = output_path {
+            self.start_transcode_in_background(
+                room_id,
+                task_id,
+                input_path,
+                output_path,
+                completion_status,
+                cx,
+            );
+        }
         cx.notify();
     }
 
@@ -1694,6 +1588,7 @@ impl RecordingPage {
         &self,
         room_id: Uuid,
         task_id: Uuid,
+        input_path: PathBuf,
         handle: Arc<TokioMutex<RecordingHandle>>,
         cx: &mut Context<Self>,
     ) {
@@ -1701,94 +1596,66 @@ impl RecordingPage {
 
         cx.spawn(async move |this, cx| {
             loop {
-                // 每秒获取一次进度
                 smol::Timer::after(std::time::Duration::from_secs(1)).await;
-
-                // 检查是否还在录制
                 let still_recording = this
                     .update(cx, |this, _cx| {
-                        this.room_states
-                            .get(&room_id)
-                            .map(|s| {
-                                s.is_recording
-                                    && s.current_task
-                                        .as_ref()
-                                        .is_some_and(|task| task.id == task_id)
-                            })
-                            .unwrap_or(false)
+                        this.room_states.get(&room_id).is_some_and(|state| {
+                            state.is_recording
+                                && state
+                                    .current_task
+                                    .as_ref()
+                                    .is_some_and(|task| task.id == task_id)
+                        })
                     })
-                    .ok()
                     .unwrap_or(false);
-
                 if !still_recording {
-                    tracing::info!("📊 房间已退出录制状态，进度监控停止: room_id={}", room_id);
                     break;
                 }
 
-                // 获取进度；终态到达后继续等待 worker 真正退出，拿到准确错误。
-                let handle = handle.clone();
+                // 等待录制进程退出后再读取成品文件。
+                let progress_handle = handle.clone();
                 let progress = runtime
                     .spawn(async move {
-                        let mut h = handle.lock().await;
-                        let progress = h.get_progress().await;
-                        let terminal = progress
-                            .as_ref()
-                            .map(|value| {
-                                matches!(
-                                    &value.status,
-                                    RecordStatus::Completed
-                                        | RecordStatus::Stopped
-                                        | RecordStatus::Error(_)
-                                )
-                            })
-                            .unwrap_or(true);
-                        let completion_error = if terminal {
-                            h.wait_for_completion()
-                                .await
-                                .err()
-                                .map(|error| error.to_string())
-                        } else {
-                            None
+                        let mut handle = progress_handle.lock().await;
+                        let progress = handle.get_progress().await;
+                        let active = progress.as_ref().is_some_and(|progress| {
+                            !matches!(
+                                &progress.status,
+                                RecordStatus::Completed
+                                    | RecordStatus::Stopped
+                                    | RecordStatus::Error(_)
+                            )
+                        });
+                        if active {
+                            return (progress, handle.status().clone());
+                        }
+
+                        let status = match handle.wait_for_completion().await {
+                            Err(error) => RecordStatus::Error(error.to_string()),
+                            Ok(()) => match progress {
+                                Some(progress) => progress
+                                    .error
+                                    .map_or_else(|| handle.status().clone(), RecordStatus::Error),
+                                None => RecordStatus::Error(
+                                    crate::i18n::tr("Streamlink worker 未返回最终状态").to_string(),
+                                ),
+                            },
                         };
-                        (progress, h.status().clone(), completion_error)
+                        (None, status)
                     })
                     .await;
 
-                match progress {
-                    Ok((Some(progress), status, completion_error)) => {
-                        if matches!(
-                            &status,
-                            RecordStatus::Completed
-                                | RecordStatus::Stopped
-                                | RecordStatus::Error(_)
-                        ) {
-                            let error = completion_error.or(progress.error.clone());
-                            let _ = this.update(cx, |this, cx| {
-                                if this.room_states.get(&room_id).is_some_and(|state| {
-                                    state.is_recording
-                                        && state
-                                            .current_task
-                                            .as_ref()
-                                            .is_some_and(|task| task.id == task_id)
-                                }) {
-                                    this.finalize_monitored_recording(room_id, status, error, cx);
-                                }
-                            });
-                            break;
-                        }
-
+                let status = match progress {
+                    Ok((Some(progress), _)) => {
                         let _ = this.update(cx, |this, cx| {
                             let mut first_media = false;
                             if let Some(state) = this.room_states.get_mut(&room_id) {
-                                if let Some(ref mut task) = state.current_task
-                                    && state.is_recording
-                                    && task.id == task_id
-                                {
+                                if let Some(task) = state.active_recording_task_mut(task_id) {
                                     first_media = task.recorded_bytes == 0 && progress.size > 0;
                                     task.recorded_bytes = progress.size;
-                                    // 首个输出字节到达后才开始计为录制时长，避免连接阶段显示假 REC 计时。
+                                    // 连接阶段尚未写入数据，不开始录制计时。
                                     if progress.size > 0 {
-                                        task.duration = chrono::Utc::now()
+                                        task.duration = Utc::now()
                                             .signed_duration_since(task.start_time)
                                             .num_seconds()
                                             .max(0)
@@ -1805,55 +1672,44 @@ impl RecordingPage {
                             }
                             cx.notify();
                         });
+                        continue;
                     }
-                    Ok((None, status, completion_error)) => {
-                        let error = completion_error.or_else(|| match &status {
-                            RecordStatus::Error(message) => Some(message.clone()),
-                            _ => Some(
-                                crate::i18n::tr("Streamlink worker 未返回最终状态").to_string(),
-                            ),
-                        });
-                        tracing::error!(
-                            "❌ 录制进度通道关闭: room_id={} error={:?}",
-                            room_id,
-                            error
-                        );
-                        let _ = this.update(cx, |this, cx| {
-                            if this.room_states.get(&room_id).is_some_and(|state| {
-                                state.is_recording
-                                    && state
-                                        .current_task
-                                        .as_ref()
-                                        .is_some_and(|task| task.id == task_id)
-                            }) {
-                                this.finalize_monitored_recording(room_id, status, error, cx);
-                            }
-                        });
-                        break;
-                    }
-                    Err(e) => {
-                        let error =
-                            crate::i18n::format("获取录制进度失败：{}", &[format!("{}", e)]);
-                        tracing::error!("❌ {}", error);
-                        let _ = this.update(cx, |this, cx| {
-                            if this.room_states.get(&room_id).is_some_and(|state| {
-                                state.is_recording
-                                    && state
-                                        .current_task
-                                        .as_ref()
-                                        .is_some_and(|task| task.id == task_id)
-                            }) {
-                                this.finalize_monitored_recording(
+                    Ok((None, status)) => status,
+                    Err(error) => {
+                        let message =
+                            crate::i18n::format("获取录制进度失败：{}", &[error.to_string()]);
+                        let stop_handle = handle.clone();
+                        match runtime
+                            .spawn(async move { stop_handle.lock().await.stop().await })
+                            .await
+                        {
+                            Ok(Ok(())) => RecordStatus::Error(message),
+                            Ok(Err(error)) => RecordStatus::Error(error.to_string()),
+                            Err(error) => {
+                                tracing::error!(
+                                    "❌ 无法等待录制进程退出: room_id={} error={}",
                                     room_id,
-                                    RecordStatus::Error(error.clone()),
-                                    Some(error),
-                                    cx,
+                                    error
                                 );
+                                break;
                             }
-                        });
-                        break;
+                        }
                     }
-                }
+                };
+
+                let _ = this.update(cx, |this, cx| {
+                    // 手动停止会取走句柄并负责结束流程，避免重复处理同一文件。
+                    if this.room_states.get(&room_id).is_some_and(|state| {
+                        state.is_recording
+                            && state
+                                .current_task
+                                .as_ref()
+                                .is_some_and(|task| task.id == task_id)
+                    }) {
+                        this.finalize_recording(room_id, task_id, input_path, status, cx);
+                    }
+                });
+                break;
             }
         })
         .detach();
@@ -1955,24 +1811,7 @@ impl RecordingPage {
                 Ok(Ok(handle)) => {
                     tracing::info!("✅ 自动录制任务已启动: {}", anchor_name);
                     let _ = this.update(cx, |this, cx| {
-                        let current = this.room_states.get(&room_id).is_some_and(|state| {
-                            state.is_recording
-                                && state
-                                    .current_task
-                                    .as_ref()
-                                    .is_some_and(|task| task.id == task_id)
-                        });
-                        if current {
-                            let handle = Arc::new(TokioMutex::new(handle));
-                            let handle_clone = handle.clone();
-                            if let Some(state) = this.room_states.get_mut(&room_id) {
-                                state.recording_handle = Some(handle);
-                            }
-                            this.start_progress_monitor(room_id, task_id, handle_clone, cx);
-                        } else {
-                            tracing::info!("⏹️ 丢弃已过期的自动录制任务: room_id={}", room_id);
-                        }
-                        cx.notify();
+                        this.recording_started(room_id, task_id, handle, cx);
                     });
                 }
                 Ok(Err(e)) => {
@@ -3610,8 +3449,9 @@ fn recording_platform(value: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod review_tests {
     use super::{
-        LiveRoomStatus, MonitoredRoom, RoomFilter, RuntimeRoomState, recording_platform,
-        room_matches_filter, room_matches_query,
+        LiveRecordConfig, LiveRoomStatus, MonitoredRoom, RecordStatus, RecordingTask,
+        RecordingTaskStatus, RoomFilter, RuntimeRoomState, Utc, Uuid, recording_outcome,
+        recording_platform, remux_recording, room_matches_filter, room_matches_query,
     };
 
     #[test]
@@ -3667,5 +3507,190 @@ mod review_tests {
         ] {
             assert_eq!(recording_platform(url), Some("unknown"));
         }
+    }
+
+    #[test]
+    fn interrupted_recording_remuxes_only_when_media_exists_and_conversion_is_enabled() {
+        let directory = tempfile::tempdir().unwrap();
+        let input = directory.path().join("interrupted.ts");
+        let error = "直播断流".to_owned();
+        let mut config = LiveRecordConfig {
+            auto_transcode: true,
+            ..Default::default()
+        };
+
+        for content in [None, Some(&[][..]), Some(b"media".as_slice())] {
+            if let Some(content) = content {
+                std::fs::write(&input, content).unwrap();
+            }
+            let (status, target) =
+                recording_outcome(&config, &input, RecordStatus::Error(error.clone()));
+            assert_eq!(status, RecordingTaskStatus::Failed(error.clone()));
+            assert_eq!(
+                target,
+                content
+                    .filter(|bytes| !bytes.is_empty())
+                    .map(|_| input.with_extension("mp4"))
+            );
+        }
+
+        config.auto_transcode = false;
+        assert_eq!(
+            recording_outcome(&config, &input, RecordStatus::Completed).1,
+            None
+        );
+        config.auto_transcode = true;
+        let already_mp4 = input.with_extension("MP4");
+        std::fs::write(&already_mp4, b"media").unwrap();
+        assert_eq!(
+            recording_outcome(&config, &already_mp4, RecordStatus::Completed).1,
+            None
+        );
+    }
+
+    #[test]
+    fn stopping_during_connection_finalizes_any_media_written_before_exit() {
+        let directory = tempfile::tempdir().unwrap();
+        let input = directory.path().join("late.ts");
+        let task_id = Uuid::new_v4();
+        let mut state = RuntimeRoomState {
+            is_recording: true,
+            current_task: Some(RecordingTask {
+                id: task_id,
+                room_id: Uuid::new_v4(),
+                output_path: input.clone(),
+                start_time: Utc::now(),
+                duration: 0,
+                recorded_bytes: 0,
+                status: RecordingTaskStatus::Recording,
+            }),
+            ..Default::default()
+        };
+        assert!(state.active_recording_task_mut(task_id).is_some());
+        assert!(state.recording_handle.is_none());
+
+        state.is_recording = false;
+        assert!(state.active_recording_task_mut(task_id).is_none());
+        let config = LiveRecordConfig {
+            auto_transcode: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            recording_outcome(&config, &input, RecordStatus::Stopped),
+            (RecordingTaskStatus::Cancelled, None)
+        );
+        std::fs::write(&input, b"media received before stop completed").unwrap();
+        assert_eq!(
+            recording_outcome(&config, &input, RecordStatus::Stopped),
+            (
+                RecordingTaskStatus::Completed,
+                Some(input.with_extension("mp4"))
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn recording_remux_publishes_playable_mp4_and_retains_ts_on_failure() {
+        let Ok(ffmpeg) = which::which("ffmpeg") else {
+            return;
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let input = directory.path().join("直播.ts");
+        let output = input.with_extension("mp4");
+        let generated = magekit_shared::create_tokio_command(&ffmpeg)
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=640x360:rate=30",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440",
+                "-t",
+                "2",
+                "-c:v",
+                "libx264",
+                "-threads",
+                "2",
+                "-preset",
+                "ultrafast",
+                "-c:a",
+                "aac",
+                "-f",
+                "mpegts",
+            ])
+            .arg(&input)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            generated.status.success(),
+            "{}",
+            String::from_utf8_lossy(&generated.stderr)
+        );
+
+        let media = std::fs::read(&input).unwrap();
+        assert!(
+            remux_recording(&ffmpeg, &input, &output)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(!input.exists());
+        let decoded = magekit_shared::create_tokio_command(&ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(&output)
+            .args(["-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            decoded.status.success(),
+            "{}",
+            String::from_utf8_lossy(&decoded.stderr)
+        );
+
+        let mp4 = std::fs::read(&output).unwrap();
+        std::fs::write(&input, &media).unwrap();
+        assert!(remux_recording(&ffmpeg, &input, &output).await.is_err());
+        assert_eq!(std::fs::read(&input).unwrap(), media);
+        assert_eq!(std::fs::read(&output).unwrap(), mp4);
+
+        let damaged = directory.path().join("damaged.ts");
+        let target = damaged.with_extension("mp4");
+        std::fs::write(&damaged, b"not MPEG-TS").unwrap();
+        assert!(remux_recording(&ffmpeg, &damaged, &target).await.is_err());
+        assert_eq!(std::fs::read(&damaged).unwrap(), b"not MPEG-TS");
+        assert!(!target.exists());
+
+        // 前 20 个 TS 包包含视频头与不完整的首帧。流复制能完成，但成品无法正常解码。
+        let truncated = directory.path().join("truncated.ts");
+        let partial = &media[..188 * 20];
+        std::fs::write(&truncated, partial).unwrap();
+        let unchecked = directory.path().join("unchecked.mp4");
+        let copied = magekit_shared::create_tokio_command(&ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(&truncated)
+            .args(["-c", "copy", "-abort_on", "empty_output"])
+            .arg(&unchecked)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            copied.status.success(),
+            "{}",
+            String::from_utf8_lossy(&copied.stderr)
+        );
+        let target = truncated.with_extension("mp4");
+        let error = remux_recording(&ffmpeg, &truncated, &target)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("MP4"), "{error}");
+        assert_eq!(std::fs::read(&truncated).unwrap(), partial);
+        assert!(!target.exists());
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 5);
     }
 }
