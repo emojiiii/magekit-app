@@ -9,5 +9,6 @@ also provides a blanket `View::render` implementation, so the original
 method call is ambiguous. No routing behavior is changed. Remove this
 patch when an upstream router release supports that GPUI API.
 
-The root workspace patches the router's GPUI dependency to the same GPUI
-Fast source used by the application and Kit.
+The vendored manifest names the same published `gpui-fast` package as MageKit
+and GPUI Kit. It also maps the router's screen-capture feature to the current
+Fast feature name.

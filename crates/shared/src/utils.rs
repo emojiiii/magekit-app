@@ -468,6 +468,16 @@ pub fn current_timestamp() -> u64 {
 
 /// 生成唯一的输出文件路径
 pub fn generate_output_path(base_dir: &Path, title: &str, extension: &str) -> Result<PathBuf> {
+    generate_output_path_avoiding(base_dir, title, extension, |_| false)
+}
+
+/// 生成目标文件名，同时避开已被其他任务预留的路径。
+pub fn generate_output_path_avoiding(
+    base_dir: &Path,
+    title: &str,
+    extension: &str,
+    is_reserved: impl Fn(&Path) -> bool,
+) -> Result<PathBuf> {
     if extension.is_empty()
         || extension.len() > 16
         || !extension.bytes().all(|byte| byte.is_ascii_alphanumeric())
@@ -479,7 +489,7 @@ pub fn generate_output_path(base_dir: &Path, title: &str, extension: &str) -> Re
 
     // 如果文件已存在，添加数字后缀
     let mut counter = 1;
-    while path.exists() {
+    while path.exists() || is_reserved(&path) {
         path = base_dir.join(format!("{}_{}.{}", safe_title, counter, extension));
         counter += 1;
     }
@@ -527,13 +537,78 @@ pub fn is_path_writable(path: &Path) -> bool {
 }
 
 /// 获取可用的磁盘空间
+#[cfg(windows)]
 pub fn get_available_space(path: &Path) -> Result<u64> {
-    // 简化实现，返回一个合理的默认值
-    // 在实际项目中，可以使用更复杂的平台特定实现
-    std::fs::metadata(path).context("Failed to get path metadata")?;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let path = path.canonicalize().context("Failed to resolve disk path")?;
+    let wide: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut available = 0u64;
+    // 路径以 NUL 结尾，可用空间由系统写入有效的 u64 指针。
+    if unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut available,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error())
+            .context("Failed to query available disk space");
+    }
+    Ok(available)
+}
 
-    // 返回1GB的默认可用空间作为占位符
-    Ok(1024 * 1024 * 1024)
+/// 判断录制历史的拥有进程是否仍在运行。
+#[cfg(windows)]
+pub fn process_is_running(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, GetLastError, STILL_ACTIVE,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    // 只查询退出状态，不获取修改或终止权限。
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        let mut exit_code = 0;
+        let result = GetExitCodeProcess(handle, &mut exit_code);
+        CloseHandle(handle);
+        result == 0 || exit_code == STILL_ACTIVE as u32
+    }
+}
+
+/// 判断录制历史的拥有进程是否仍在运行。
+#[cfg(unix)]
+pub fn process_is_running(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if pid == 0 {
+        return false;
+    }
+    // 信号 0 只查询进程是否存在，不向进程发送信号。
+    (unsafe { libc::kill(pid, 0) == 0 })
+        || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// 获取可用的磁盘空间。
+#[cfg(unix)]
+pub fn get_available_space(path: &Path) -> Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // statvfs 成功后会初始化整个结果结构。
+    if unsafe { libc::statvfs(path.as_ptr(), stats.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("Failed to query available disk space");
+    }
+    let stats = unsafe { stats.assume_init() };
+    Ok((u128::from(stats.f_bavail) * u128::from(stats.f_frsize)).min(u128::from(u64::MAX)) as u64)
 }
 
 /// 获取配置文件路径

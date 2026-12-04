@@ -150,7 +150,17 @@ impl LiveRecorder {
         let info = if fast_soop_path.is_some() {
             None
         } else {
-            let info = probe(&runtime, url, &config, cookies, &credentials, false, false).await?;
+            let status_only = magekit_shared::platform_from_url(url) == Some("douyu");
+            let info = probe(
+                &runtime,
+                url,
+                &config,
+                cookies,
+                &credentials,
+                false,
+                status_only,
+            )
+            .await?;
             if info.room.status != crate::types::LiveStatus::Live {
                 return Err(RecorderError::StreamNotAvailable("直播间未开播".into()));
             }

@@ -73,7 +73,7 @@ YouTube 的 JavaScript challenge 可能需要 Deno。MageKit 可从官方发布�
 
 ### 环境要求
 
-- 支持 **Rust edition 2024** 的当前稳定版工具链，以及 Git
+- **Rust 1.100 或更高版本**，以及 Git
 - **Python 3**，用于录制模块的构建辅助脚本和翻译检查
 - **Windows：** Visual Studio C++ 构建工具与 Windows SDK
 - **macOS：** Xcode Command Line Tools

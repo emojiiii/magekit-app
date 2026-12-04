@@ -22,6 +22,8 @@ dash-mpd = "0.6"
 aes = "0.8"
 cbc = { version = "0.1", features = ["alloc"] }
 hex = "0.4"
+sha2 = "0.10"
+tempfile = "3"
 
 [dependencies.serde]
 workspace = true
@@ -34,4 +36,3 @@ serde = ["dep:serde"]
 
 [dev-dependencies]
 hyper = { version = "0.14", features = ["server", "http1", "http2", "stream"] }
-tempfile = "3"

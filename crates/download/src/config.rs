@@ -48,6 +48,8 @@ pub enum DownloadStrategy {
 /// 额外参数，用于透传给外部工具或下载器实现
 #[derive(Clone, Debug, Default)]
 pub struct DownloadExtra {
+    /// 任务身份，用来隔离同名下载的断点文件。
+    pub task_id: Option<magekit_shared::TaskId>,
     /// 附加 HTTP headers
     pub headers: HashMap<String, String>,
     /// 附加 Cookie（格式 "k1=v1; k2=v2"）

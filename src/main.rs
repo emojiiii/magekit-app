@@ -6,7 +6,7 @@
 
 use anyhow::Result;
 use gpui::*;
-use gpui_kit::component::{Root, TitleBar};
+use gpui_kit::component::TitleBar;
 use gpui_router::init as router_init;
 use std::{path::PathBuf, sync::Arc};
 use tracing_subscriber::{
@@ -117,7 +117,7 @@ fn main() -> Result<()> {
         apply_saved_kit_theme(&app_state.config().ui.theme, cx);
 
         // 打开主窗口（无边框 + 自定义 TitleBar）
-        if let Err(e) = cx.open_window(
+        if let Err(e) = gpui_kit::open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds {
                     origin: point(px(100.0), px(100.0)),
@@ -141,13 +141,8 @@ fn main() -> Result<()> {
                 tabbing_identifier: None,
                 ..TitleBar::window_options()
             },
-            |window, cx| {
-                // 创建主窗口组件
-                let main_window = cx.new(|cx| MainWindow::new(app_state.clone(), window, cx));
-
-                // 窗口的第一级必须是Root组件
-                cx.new(|cx| Root::new(main_window, window, cx))
-            },
+            cx,
+            |window, cx| cx.new(|cx| MainWindow::new(app_state.clone(), window, cx)),
         ) {
             tracing::error!("❌ 打开窗口失败: {}", e);
             return;

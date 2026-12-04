@@ -109,6 +109,9 @@ pub struct DownloadOptions {
     /// 任务标题（用于任务列表显示/命名）。
     #[serde(default)]
     pub task_title: Option<String>,
+    /// 频道批量任务在取得下载并发名额后再解析完整视频信息。
+    #[serde(default)]
+    pub resolve_before_download: bool,
 }
 
 impl Default for DownloadOptions {
@@ -130,6 +133,7 @@ impl Default for DownloadOptions {
             ffmpeg_url: None,
             ffmpeg_args: Vec::new(),
             task_title: None,
+            resolve_before_download: false,
         }
     }
 }

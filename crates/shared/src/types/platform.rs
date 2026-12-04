@@ -285,6 +285,39 @@ impl LiveRecordQuality {
     }
 }
 
+/// 单个直播间的录制限制。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RoomRecordingRule {
+    /// 允许自动录制的本机时间段。
+    pub window: Option<RecordingWindow>,
+    /// 单场最长录制时间（秒）。
+    pub max_duration_secs: Option<u64>,
+    /// 录制目录所在磁盘的最低可用字节数。
+    pub min_free_bytes: Option<u64>,
+}
+
+/// 每天重复的时间段，结束时间早于开始时间表示跨午夜。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RecordingWindow {
+    /// 开始时间（含）。
+    pub start: chrono::NaiveTime,
+    /// 结束时间（不含）。
+    pub end: chrono::NaiveTime,
+}
+
+impl RoomRecordingRule {
+    /// 检查本机时间是否允许启动或继续自动录制。
+    pub fn allows_automatic_at(&self, time: chrono::NaiveTime) -> bool {
+        self.window.as_ref().is_none_or(|window| {
+            if window.start < window.end {
+                time >= window.start && time < window.end
+            } else {
+                time >= window.start || time < window.end
+            }
+        })
+    }
+}
+
 /// 监控的直播间信息（持久化用）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MonitoredRoom {
@@ -304,6 +337,9 @@ pub struct MonitoredRoom {
     /// 是否自动录制。
     #[serde(default = "default_true")]
     pub auto_record: bool,
+    /// 房间录制时段、时长和磁盘限制。
+    #[serde(default)]
+    pub recording_rule: RoomRecordingRule,
     /// 添加时间。
     pub added_at: chrono::DateTime<chrono::Utc>,
     /// 最后检查时间。
@@ -329,6 +365,7 @@ impl MonitoredRoom {
             anchor_name,
             monitoring_enabled: true,
             auto_record: true,
+            recording_rule: RoomRecordingRule::default(),
             added_at: chrono::Utc::now(),
             last_checked: None,
             last_live_at: None,
@@ -405,7 +442,7 @@ pub struct RecordingTask {
 }
 
 /// 录制任务状态。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum RecordingTaskStatus {
     /// 录制中。
     Recording,

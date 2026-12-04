@@ -104,6 +104,8 @@ impl TaskStatus {
 pub enum TaskUpdate {
     /// 新任务创建。
     Created(TaskStatus),
+    /// 批量加入的任务在同一次事件中发布。
+    BatchCreated(Vec<TaskStatus>),
     /// 进度更新。
     Progress(TaskId, f32, u64, Option<u64>, Option<u64>, Option<Duration>),
     /// 状态切换。

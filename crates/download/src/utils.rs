@@ -1,6 +1,9 @@
 use std::path::PathBuf;
 use std::{collections::hash_map::DefaultHasher, hash::Hasher, path::Path};
 
+use magekit_shared::TaskId;
+use sha2::{Digest, Sha256};
+
 use crate::config::DownloadRequest;
 use crate::error::{DownloadError, DownloadResult};
 
@@ -97,13 +100,28 @@ pub fn resolve_output_path(request: &DownloadRequest, url: &url::Url) -> Downloa
     Ok(dir.join(filename))
 }
 
-/// 直链/合并临时文件路径（`<filename>.part`）
-pub fn part_path_for_output(output_path: &Path) -> PathBuf {
-    let file_name = output_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("download.bin");
-    output_path.with_file_name(format!("{}.part", file_name))
+pub fn task_part_prefix(task_id: TaskId) -> String {
+    format!(".magekit-{}-", task_id.simple())
+}
+
+/// yt-dlp 任务的同卷工作目录，暂停或退出后可复用。
+pub fn ytdlp_task_directory(output_dir: &Path, task_id: TaskId) -> PathBuf {
+    output_dir
+        .join(".magekit-ytdlp")
+        .join(task_id.simple().to_string())
+}
+
+/// 按任务、实际请求 URL 和文件名隔离直链断点。旧的同名 .part 无法确认归属。
+pub fn direct_part_path(output_path: &Path, url: &url::Url, task_id: Option<TaskId>) -> PathBuf {
+    let mut hash = Sha256::new();
+    hash.update(url.as_str());
+    hash.update([0]);
+    if let Some(name) = output_path.file_name() {
+        hash.update(name.as_encoded_bytes());
+    }
+    let digest = hex::encode(&hash.finalize()[..16]);
+    let prefix = task_id.map_or_else(|| ".magekit-".to_string(), task_part_prefix);
+    output_path.with_file_name(format!("{prefix}{digest}.part"))
 }
 
 /// HLS 分段缓存目录（稳定且尽量避免冲突）

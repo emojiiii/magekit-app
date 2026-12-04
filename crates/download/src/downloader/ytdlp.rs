@@ -6,6 +6,7 @@ use magekit_shared::create_tokio_ytdlp_command;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio_util::sync::CancellationToken;
 
+use super::ytdlp_output::StagedOutput;
 use crate::config::DownloadRequest;
 use crate::error::{DownloadError, DownloadResult};
 use crate::progress::{
@@ -46,7 +47,7 @@ impl crate::downloader::Downloader for YtDlpDownloader {
 
     async fn download(
         &self,
-        request: DownloadRequest,
+        mut request: DownloadRequest,
         callback: &dyn DownloadCallback,
         cancel: CancellationToken,
     ) -> DownloadResult<DownloadOutcome> {
@@ -65,6 +66,7 @@ impl crate::downloader::Downloader for YtDlpDownloader {
 
         callback.on_progress(DownloadProgress::preparing());
 
+        let staged_output = StagedOutput::prepare(&mut request)?;
         let output_template = build_output_template(&request)?;
         tracing::info!("📁 输出路径: {:?}", output_template);
 
@@ -274,6 +276,9 @@ impl crate::downloader::Downloader for YtDlpDownloader {
                 "yt-dlp succeeded but output path was not detected".into(),
             ));
         }
+        if let Some(staged) = &staged_output {
+            staged.verify(&final_output)?;
+        }
         final_output = maybe_transcode_youtube_to_h264_mp4(
             &self.ffmpeg_path,
             &request.url,
@@ -282,6 +287,14 @@ impl crate::downloader::Downloader for YtDlpDownloader {
             &cancel,
         )
         .await?;
+        if let Some(staged) = staged_output {
+            if cancel.is_cancelled() {
+                return Err(DownloadError::Canceled);
+            }
+            final_output = tokio::task::spawn_blocking(move || staged.publish(&final_output))
+                .await
+                .map_err(|error| DownloadError::Internal(error.to_string()))??;
+        }
         tracing::info!("✅ 下载完成，输出文件: {:?}", final_output);
         tracing::info!(
             "📊 最终统计: downloaded={}, total={:?}",

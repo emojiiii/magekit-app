@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 use crate::config::DownloadRequest;
 use crate::error::{DownloadError, DownloadResult};
 use crate::progress::{DownloadCallback, DownloadOutcome, DownloadProgress};
-use crate::utils::{part_path_for_output, resolve_output_path};
+use crate::utils::{direct_part_path, resolve_output_path};
 
 /// 直链 HTTP 下载
 pub struct DirectDownloader;
@@ -65,7 +65,7 @@ impl crate::downloader::Downloader for DirectDownloader {
 
         // 输出路径与临时文件
         let output_path = resolve_output_path(&request, &url)?;
-        let temp_path = part_path_for_output(&output_path);
+        let temp_path = direct_part_path(&output_path, &url, request.extra.task_id);
         if let Some(dir) = output_path.parent() {
             tokio::fs::create_dir_all(dir).await?;
         }
@@ -271,7 +271,15 @@ impl crate::downloader::Downloader for DirectDownloader {
                 "Downloaded size does not match response length".into(),
             ));
         }
-        tokio::fs::rename(&temp_path, &output_path).await?;
+        let destination = output_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut part = tempfile::TempPath::try_from_path(temp_path)?;
+            part.disable_cleanup(true);
+            part.persist_noclobber(destination)
+                .map_err(|error| error.error)
+        })
+        .await
+        .map_err(|error| DownloadError::Internal(error.to_string()))??;
         callback.on_progress(DownloadProgress::completed(downloaded, total));
 
         callback.on_complete(DownloadOutcome {

@@ -45,9 +45,7 @@ default = [
 font-kit = ["gpui/font-kit"]
 inspector = ["gpui/inspector"]
 leak-detection = ["gpui/leak-detection"]
-macos-blade = ["gpui/macos-blade"]
-runtime_shaders = ["gpui/runtime_shaders"]
-screen-capture = ["gpui/scap"]
+screen-capture = ["gpui/screen-capture"]
 test-support = ["gpui/test-support"]
 wayland = ["gpui/wayland"]
 x11 = ["gpui/x11"]
@@ -74,7 +72,8 @@ name = "sub_router"
 path = "examples/sub_router.rs"
 
 [dependencies.gpui]
-version = "0.2.1"
+package = "gpui-fast"
+version = "=0.1.20"
 
 [dependencies.gpui-router-macros]
 version = "0.2.7"
@@ -89,5 +88,6 @@ version = "0.8.6"
 version = "1.15.1"
 
 [dev-dependencies.gpui]
-version = "0.2.1"
+package = "gpui-fast"
+version = "=0.1.20"
 features = ["test-support"]

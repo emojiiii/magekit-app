@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 from html.parser import HTMLParser
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qs, urlencode, urljoin, urlparse
 
 OFFLINE, UNSUPPORTED, AUTH, FAILED, TIMEOUT = 10, 11, 12, 13, 14
 logging.disable(logging.CRITICAL)
@@ -30,6 +30,10 @@ class SoopResolutionTimeout(Exception):
 
 
 class SoopQualityUnavailable(Exception):
+    pass
+
+
+class DouyuRoomError(Exception):
     pass
 
 
@@ -155,20 +159,73 @@ def make_session(request):
     return session
 
 
+def douyu_room_url(session, url):
+    parsed = urlparse(url)
+    query = parse_qs(parsed.query)
+    if parsed.path.startswith("/topic/"):
+        numbered_topic = re.fullmatch(r"/topic/(\d+)/?", parsed.path)
+        alias = query.get("rid", [numbered_topic[1] if numbered_topic else ""])[0]
+    else:
+        route = re.fullmatch(r"/(?:room/)?([\w-]{1,128})/?", parsed.path, re.ASCII)
+        alias = route[1] if route else ""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", alias):
+        raise DouyuRoomError("斗鱼链接中没有可识别的房间号")
+
+    # 数字短号也可能属于别的房间。页面的播放器参数才是当前链接的真实房号。
+    page_url = f"https://www.douyu.com/{alias}"
+    page = session.http.get(page_url, headers={"Referer": page_url}).text
+    room = re.search(r"\bgetLegacyFirstStream\(\s*\{\s*roomID\s*:\s*(\d+)\b", page)
+    if not room:
+        room = re.search(r'\bid="FLFS"\s+data-room-id="(\d+)"', page)
+    if not room:
+        raise DouyuRoomError("斗鱼直播页未返回真实房号")
+    target = f"https://www.douyu.com/{room[1]}"
+    if query.get("dyshid"):
+        target += "?" + urlencode({"dyshid": query["dyshid"][0]})
+    return target
+
+
+def douyu_room_status(plugin):
+    rid = plugin.match["rid"]
+    response = plugin.session.http.get(f"https://www.douyu.com/betard/{rid}",
+                                       headers={"Referer": plugin.url})
+    try:
+        room = response.json()["room"]
+        status = str(room["show_status"])
+        if str(room["room_id"]) != rid or status not in ("0", "1", "2"):
+            raise ValueError("Invalid Douyu room status or identity")
+    except (KeyError, TypeError, ValueError) as error:
+        raise DouyuRoomError("斗鱼房态接口未返回有效数据") from error
+
+    plugin.id = rid
+    plugin.author = room.get("nickname") or room.get("owner_name")
+    plugin.title = room.get("room_name")
+    if status != "1":
+        return "Offline"
+    return "Playback" if str(room.get("videoLoop")) == "1" else "Live"
+
+
 def resolve(request):
     session = make_session(request)
-    name, cls, url = session.resolve_url(request["url"], follow_redirect=False)
-    options = {}
-    if name == "soop":
-        # SOOP 原画分片可能来不及整片下载，收到媒体数据就先交给录制流程。
-        session.set_option("hls-segment-stream-data", True)
-        credentials = request.get("soop_credentials") or {}
-        username = credentials.get("username")
-        password = credentials.get("password")
-        if isinstance(username, str) and username.strip() and isinstance(password, str) and password:
-            options = {"username": username, "password": password}
-    plugin = cls(session, url, options=options)
-    return session, name, plugin
+    try:
+        url = request["url"]
+        if matching_domain(urlparse(url).hostname, "douyu.com"):
+            url = douyu_room_url(session, url)
+        name, cls, url = session.resolve_url(url, follow_redirect=False)
+        options = {}
+        if name == "soop":
+            # SOOP 原画分片可能来不及整片下载，收到媒体数据就先交给录制流程。
+            session.set_option("hls-segment-stream-data", True)
+            credentials = request.get("soop_credentials") or {}
+            username = credentials.get("username")
+            password = credentials.get("password")
+            if isinstance(username, str) and username.strip() and isinstance(password, str) and password:
+                options = {"username": username, "password": password}
+        plugin = cls(session, url, options=options)
+        return session, name, plugin
+    except Exception:
+        session.http.close()
+        raise
 
 
 def plugin_streams(name, plugin):
@@ -718,19 +775,23 @@ def probe(request):
     session, name, plugin = resolve(request)
     try:
         status_only = name == "soop" and request.get("status_only", False)
-        if status_only:
-            live = soop_is_live(plugin)
-            streams = {}
+        streams = {}
+        if name == "douyu":
+            status = douyu_room_status(plugin)
+            if status == "Live" and not request.get("status_only", False):
+                streams = plugin_streams(name, plugin)
+        elif status_only:
+            status = "Live" if soop_is_live(plugin) else "Offline"
         else:
             streams = plugin_streams(name, plugin)
-            live = bool(streams)
+            status = "Live" if streams else "Offline"
         parsed = urlparse(request["url"])
         room_id = str(plugin.id or parsed.path.rstrip("/").rsplit("/", 1)[-1] or parsed.hostname)[:256]
         extra = {"streamlink_plugin": name, "streamlink_qualities": list(streams)[:100]}
-        if status_only and live and hasattr(plugin, "magekit_soop_hint"):
+        if status_only and status == "Live" and hasattr(plugin, "magekit_soop_hint"):
             extra["soop_hint"] = plugin.magekit_soop_hint
         room = dict(room_id=room_id, anchor_name=str(plugin.author or room_id)[:256],
-                    title=str(plugin.title or room_id)[:512], status="Live" if live else "Offline",
+                    title=str(plugin.title or room_id)[:512], status=status,
                     start_time=None, viewer_count=None,
                     cover_url=cache_page_cover(
                         session, request["url"], request.get("cover_cache_path"), name
@@ -776,13 +837,15 @@ def prepare_soop(request):
 
 
 def classify(error):
-    from streamlink.exceptions import NoPluginError
     if isinstance(error, SoopAuthError):
         return AUTH, str(error)
     if isinstance(error, SoopResolutionTimeout):
         return TIMEOUT, "SOOP 直播授权解析超过 20 秒；请检查代理、网络或稍后重试"
     if isinstance(error, SoopQualityUnavailable):
         return FAILED, "SOOP 首次选中的清晰度暂不可用"
+    if isinstance(error, DouyuRoomError):
+        return FAILED, str(error)
+    from streamlink.exceptions import NoPluginError
     if isinstance(error, NoPluginError):
         return UNSUPPORTED, "No Streamlink plugin matches this room URL"
     # Never return raw plugin errors: they can contain signed URLs or cookie values.
@@ -844,6 +907,8 @@ def pull(request):
         session, name, plugin = resolve(request)
         quality = request.get("config", {}).get("quality", "Original")
         stage = "select"
+        if name == "douyu" and douyu_room_status(plugin) != "Live":
+            return OFFLINE
         source_stream = (
             soop_selected_stream(plugin, quality, request.get("soop_quality_offset", 0),
                                  request.get("soop_hint"), request.get("soop_preset"))
@@ -851,6 +916,8 @@ def pull(request):
             else choose_stream(plugin_streams(name, plugin), quality)
         )
         if source_stream is None:
+            if name == "douyu":
+                raise DouyuRoomError("斗鱼直播间已开播，但 Streamlink 暂未取得直播流")
             return OFFLINE
         if name == "soop":
             selected_quality = getattr(plugin, "magekit_selected_quality", None)

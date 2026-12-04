@@ -2,6 +2,7 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 
 use download::progress::DownloadCallback;
+use download::utils::direct_part_path;
 use download::{DownloadClient, DownloadOutput, DownloadRequest, DownloadStrategy};
 use hyper::service::{make_service_fn, service_fn};
 use hyper::{Body, Request, Response, Server, StatusCode};
@@ -29,7 +30,7 @@ async fn direct_resume_range() {
     req.timeout = Some(std::time::Duration::from_secs(10));
 
     // 模拟中断：预写入部分 .part 文件
-    let partial_path = dir.path().join("file.bin.part");
+    let partial_path = direct_part_path(&dir.path().join("file.bin"), &req.url, None);
     tokio::fs::write(&partial_path, b"hello").await.unwrap();
 
     let client = DownloadClient::with_defaults();
@@ -62,7 +63,7 @@ async fn direct_no_range_fallback() {
     req.resume = true;
 
     // 先写入部分 .part
-    let partial_path = dir.path().join("norange.bin.part");
+    let partial_path = direct_part_path(&dir.path().join("norange.bin"), &req.url, None);
     tokio::fs::write(&partial_path, b"partial").await.unwrap();
 
     let client = DownloadClient::with_defaults();
@@ -208,6 +209,7 @@ async fn direct_timeout() {
     let mut req = DownloadRequest::new(url, output);
     req.strategy = DownloadStrategy::Direct;
     req.timeout = Some(std::time::Duration::from_millis(10));
+    let partial = direct_part_path(&dir.path().join("slow.bin"), &req.url, None);
 
     let client = DownloadClient::with_defaults();
     let cancel = CancellationToken::new();
@@ -215,7 +217,7 @@ async fn direct_timeout() {
     assert!(res.is_err());
 
     // 超时失败后 .part 应不存在
-    assert!(!dir.path().join("slow.bin.part").exists());
+    assert!(!partial.exists());
 
     let _ = shutdown_tx.send(());
 }
@@ -263,8 +265,6 @@ async fn assert_direct_cancels_promptly(path: &str) {
 async fn direct_resume_rejects_wrong_range_without_corrupting_partial() {
     let (addr, shutdown) = spawn_test_server().await;
     let directory = tempfile::tempdir().unwrap();
-    let partial = directory.path().join("output.bin.part");
-    tokio::fs::write(&partial, "saved").await.unwrap();
     let mut request = DownloadRequest::new(
         format!("http://{addr}/wrong-range.bin").parse().unwrap(),
         DownloadOutput {
@@ -274,6 +274,8 @@ async fn direct_resume_rejects_wrong_range_without_corrupting_partial() {
         },
     );
     request.strategy = DownloadStrategy::Direct;
+    let partial = direct_part_path(&directory.path().join("output.bin"), &request.url, None);
+    tokio::fs::write(&partial, "saved").await.unwrap();
     let result = DownloadClient::with_defaults()
         .download(request, &NoopCallback, CancellationToken::new())
         .await;
@@ -287,9 +289,6 @@ async fn direct_resume_rejects_wrong_range_without_corrupting_partial() {
 async fn direct_resume_revalidates_a_restarted_html_response() {
     let (addr, shutdown) = spawn_test_server().await;
     let directory = tempfile::tempdir().unwrap();
-    tokio::fs::write(directory.path().join("output.mp4.part"), "partial")
-        .await
-        .unwrap();
     let mut request = DownloadRequest::new(
         format!("http://{addr}/error-page").parse().unwrap(),
         DownloadOutput {
@@ -299,11 +298,53 @@ async fn direct_resume_revalidates_a_restarted_html_response() {
         },
     );
     request.strategy = DownloadStrategy::Direct;
+    let partial = direct_part_path(&directory.path().join("output.mp4"), &request.url, None);
+    tokio::fs::write(partial, "partial").await.unwrap();
     let result = DownloadClient::with_defaults()
         .download(request, &NoopCallback, CancellationToken::new())
         .await;
     assert!(result.is_err());
     assert!(!directory.path().join("output.mp4").exists());
+    let _ = shutdown.send(());
+}
+
+#[tokio::test]
+async fn same_output_cannot_resume_another_source_or_overwrite_a_completed_file() {
+    let (addr, shutdown) = spawn_test_server().await;
+    let directory = tempfile::tempdir().unwrap();
+    let output = directory.path().join("video.bin");
+    let mut request = DownloadRequest::new(
+        format!("http://{addr}/file.bin").parse().unwrap(),
+        DownloadOutput {
+            directory: directory.path().into(),
+            template: None,
+            full_path: Some(output.clone()),
+        },
+    );
+    request.strategy = DownloadStrategy::Direct;
+    let other_source = format!("http://{addr}/different.bin").parse().unwrap();
+    let other_part = direct_part_path(&output, &other_source, None);
+    let legacy_part = directory.path().join("video.bin.part");
+    tokio::fs::write(&other_part, b"wrong").await.unwrap();
+    tokio::fs::write(&legacy_part, b"wrong").await.unwrap();
+
+    let client = DownloadClient::with_defaults();
+    client
+        .download(request.clone(), &NoopCallback, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(tokio::fs::read(&output).await.unwrap(), b"hello world!");
+    assert_eq!(tokio::fs::read(other_part).await.unwrap(), b"wrong");
+    assert_eq!(tokio::fs::read(legacy_part).await.unwrap(), b"wrong");
+
+    request.url = format!("http://{addr}/norange.bin").parse().unwrap();
+    assert!(
+        client
+            .download(request, &NoopCallback, CancellationToken::new())
+            .await
+            .is_err()
+    );
+    assert_eq!(tokio::fs::read(output).await.unwrap(), b"hello world!");
     let _ = shutdown.send(());
 }
 

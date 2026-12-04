@@ -16,7 +16,7 @@ use magekit_tool_manager::{ToolManager, ToolManagerEvent};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::runtime::Runtime;
-use tokio::sync::{RwLock, broadcast, mpsc};
+use tokio::sync::{RwLock, broadcast, mpsc, watch};
 
 use super::types::AppEvent;
 
@@ -39,12 +39,15 @@ pub struct AppState {
     pub config: Arc<RwLock<AppConfig>>,
     /// 任务状态缓存（由事件驱动更新，GUI 只读访问）
     pub tasks: Arc<RwLock<HashMap<TaskId, TaskStatus>>>,
+    pub task_changes: watch::Sender<()>,
     /// 应用事件发送器（用于通知 UI）
     pub event_tx: mpsc::Sender<AppEvent>,
     /// 应用事件接收器
     pub event_rx: mpsc::Receiver<AppEvent>,
     /// Tokio 运行时
     pub runtime: Arc<Runtime>,
+    pub recording_history: Arc<super::recording::RecordingHistory>,
+    pub channel_history: Arc<super::channel_history::ChannelHistory>,
 }
 
 impl AppState {
@@ -74,6 +77,13 @@ impl AppState {
 
         // 创建工具管理器
         let tool_manager = Arc::new(ToolManager::new_sync()?);
+        let data_dir = magekit_shared::utils::get_app_data_dir()?;
+        let recording_history = Arc::new(super::recording::RecordingHistory::new(
+            data_dir.join("recording-history"),
+        ));
+        let channel_history = Arc::new(super::channel_history::ChannelHistory::new(
+            data_dir.join("channel-history.json"),
+        ));
 
         // 初始化任务列表
         let tasks = Arc::new(RwLock::new(HashMap::new()));
@@ -83,6 +93,8 @@ impl AppState {
         let event_tx_clone = event_tx.clone();
         let tasks_clone = tasks.clone();
         let tool_manager_for_listener = tool_manager.clone();
+        let (task_changes, _) = watch::channel(());
+        let task_changes_for_listener = task_changes.clone();
 
         runtime.spawn(async move {
             Self::event_listener_loop(
@@ -90,6 +102,7 @@ impl AppState {
                 tool_manager_rx,
                 event_tx_clone,
                 tasks_clone,
+                task_changes_for_listener,
             )
             .await;
         });
@@ -128,7 +141,10 @@ impl AppState {
                 if !tasks_to_resume.is_empty() {
                     tracing::info!("🔄 自动恢复 {} 个下载任务", tasks_to_resume.len());
                     for task_id in tasks_to_resume {
-                        if let Err(e) = tool_manager_clone.resume_download(task_id).await {
+                        if let Err(e) = tool_manager_clone
+                            .recover_interrupted_download(task_id)
+                            .await
+                        {
                             tracing::warn!("⚠️ 恢复任务 {} 失败: {}", task_id, e);
                         }
                     }
@@ -140,9 +156,12 @@ impl AppState {
             tool_manager,
             config,
             tasks,
+            task_changes,
             event_rx,
             event_tx,
             runtime,
+            recording_history,
+            channel_history,
         })
     }
 
@@ -154,6 +173,7 @@ impl AppState {
         mut tool_manager_rx: broadcast::Receiver<ToolManagerEvent>,
         event_tx: mpsc::Sender<AppEvent>,
         tasks: Arc<RwLock<HashMap<TaskId, TaskStatus>>>,
+        task_changes: watch::Sender<()>,
     ) {
         tracing::info!("🎧 开始监听 ToolManager 事件");
 
@@ -164,6 +184,7 @@ impl AppState {
                         ToolManagerEvent::TaskUpdate(update) => {
                             // 更新本地任务缓存
                             Self::apply_task_update(&tasks, update).await;
+                            task_changes.send_replace(());
 
                             // 转发到应用事件（非阻塞：避免 UI 未消费导致监听循环卡死）
                             // 说明：当前仓库里没有消费 `AppState::recv_event()` 的地方，
@@ -191,6 +212,8 @@ impl AppState {
                     for status in snapshot {
                         tasks_guard.insert(status.id, status);
                     }
+                    drop(tasks_guard);
+                    task_changes.send_replace(());
                 }
                 Err(broadcast::error::RecvError::Closed) => {
                     tracing::info!("ToolManager 事件通道已关闭");
@@ -215,6 +238,9 @@ impl AppState {
                     status.title.as_deref().unwrap_or("Unknown")
                 );
                 tasks.insert(status.id, status.clone());
+            }
+            TaskUpdate::BatchCreated(statuses) => {
+                tasks.extend(statuses.iter().map(|status| (status.id, status.clone())));
             }
             TaskUpdate::Progress(task_id, progress, downloaded, total, speed, eta) => {
                 if let Some(task) = tasks.get_mut(task_id) {

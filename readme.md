@@ -73,7 +73,7 @@ For non-Douyin live recording, install the **Streamlink** environment from Tools
 
 ### Requirements
 
-- A current stable Rust toolchain supporting **edition 2024**, plus Git
+- **Rust 1.100 or later**, plus Git
 - **Python 3** for the recorder's build helper and translation checks
 - **Windows:** Visual Studio C++ build tools and the Windows SDK
 - **macOS:** Xcode Command Line Tools

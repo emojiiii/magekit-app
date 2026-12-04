@@ -2,27 +2,23 @@
 
 ## Dependency identity and reproducibility
 
-MageKit uses [GPUI Fast](https://github.com/longbridge/gpui-fast) and the
-[GPUI Kit facade](https://github.com/longbridge/gpui-kit). GPUI Fast is an
-experimental retained-mode fork; this is not a stable GPUI release upgrade.
+MageKit pins GPUI Fast 0.1.20 and GPUI Kit 0.12.0 from crates.io. Kit enables
+the Fast backend with the component, asset, and X11 features. The app and
+its vendored router use the same `gpui-fast` package, and the HTTP adapter
+shares Fast's pinned HTTP trait package. [GPUI Fast release notes](https://github.com/longbridge/gpui-fast/releases/tag/v0.1.20),
+[GPUI Kit release notes](https://github.com/longbridge/gpui-kit/releases/tag/v0.12.0).
 
-GPUI Kit's default branch currently uses `gpui-pre` snapshots, not GPUI Fast.
-This application therefore pins Kit's upstream `gpui-fast-main` integration
-commit `0067bafcf3160cb871eff2521e98a51e526da175`. All GPUI Fast crates use the
-same Git source, with commit `10d005166a9f9e079d55ebfb700035f3860c3e71`
-recorded in `Cargo.lock`. The crates.io GPUI patch also routes `gpui-router`
-through this source, avoiding two incompatible sets of GPUI types. A small
-vendored router compatibility patch disambiguates `RenderOnce::render` from
-GPUI Fast’s blanket `View::render`; see `vendor/gpui-router/PATCHES.md`.
+Build and test with `--locked`. Update Fast, Kit, the router's Fast dependency,
+and the matching HTTP adapter together. The router's local compatibility
+patch is described in `vendor/gpui-router/PATCHES.md`.
 
-Build and test with `--locked`. Update the Kit integration revision and GPUI
-Fast lockfile entries together, then check all supported desktop targets.
-A future Kit release may replace this temporary upstream integration branch.
+Use Rust 1.100 or later. GPUI Fast's macros use the string trimming API
+stabilized in that release. [Rust 1.100 release notes](https://blog.rust-lang.org/2026/11/12/Rust-1.100.0/).
 
-The application initializes its platform with `gpui_kit::application()` and
-uses Kit's component and asset modules. Kit's Root owns dialog/notification
-layers. Theme updates must use `Theme::update` to synchronize the unstyled
-base layer's theme tokens as well as styled components.
+`gpui_kit::application()` initializes the platform. `gpui_kit::open_window()`
+installs the Base Root that owns dialogs and notifications. Use `Theme::update`
+to synchronize Base and Component theme tokens. MageKit supplies the Windows
+manifest with per-monitor DPI awareness and Common Controls v6.
 
 ## Language
 

@@ -176,7 +176,7 @@ pub async fn extract_video_info(
         cmd.arg("--add-header").arg(format!("Cookie: {}", cookie));
     }
 
-    cmd.arg("--").arg(&normalized_url);
+    cmd.kill_on_drop(true).arg("--").arg(&normalized_url);
     let output = cmd
         .output()
         .await

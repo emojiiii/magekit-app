@@ -75,6 +75,9 @@ pub struct TasksPage {
     filter: TaskFilter,
     pending_tasks: HashSet<TaskId>,
     clearing: bool,
+    state: gpui::ListState,
+    layout: Vec<(TaskId, std::mem::Discriminant<TaskState>)>,
+    _listener: Task<()>,
 }
 
 impl TasksPage {
@@ -82,69 +85,39 @@ impl TasksPage {
         // 初始加载任务列表
         let tasks = app_state.get_all_tasks_sync();
 
-        let page = Self {
-            app_state: app_state.clone(),
+        let mut changes = app_state.task_changes.subscribe();
+        let view_state = app_state.clone();
+        let listener = cx.spawn(async move |this, cx| {
+            while changes.changed().await.is_ok() {
+                // 进度通知到达时缓存已经更新；一批连续通知只读取一次快照。
+                smol::Timer::after(std::time::Duration::from_millis(75)).await;
+                changes.borrow_and_update();
+                let tasks = smol::unblock({
+                    let app = view_state.clone();
+                    move || app.get_all_tasks_sync()
+                })
+                .await;
+                if this
+                    .update(cx, |page, cx| {
+                        page.tasks = tasks;
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        Self {
+            app_state,
             tasks,
             filter: TaskFilter::All,
             pending_tasks: HashSet::new(),
             clearing: false,
-        };
-
-        // 事件驱动刷新：订阅 ToolManager 事件，收到更新后从 AppState 缓存读取最新任务列表
-        // 额外加一个低频 tick，确保页面销毁后能及时退出循环（避免永久等待 recv）。
-        let mut tool_manager_rx = app_state.tool_manager.subscribe();
-        let app_state_for_events = app_state.clone();
-        cx.spawn(async move |this, cx| {
-            loop {
-                tokio::select! {
-                    evt = tool_manager_rx.recv() => {
-                        match evt {
-                            Ok(_) => {}
-                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                        }
-                    }
-                    _ = smol::Timer::after(std::time::Duration::from_secs(1)) => {}
-                }
-
-                // 从 AppState 缓存读取最新任务
-                let tasks: Vec<TaskStatus> = smol::unblock({
-                    let app_state = app_state_for_events.clone();
-                    move || app_state.get_all_tasks_sync()
-                })
-                .await;
-
-                // 更新本地任务列表
-                let should_continue = this.update(cx, |this, cx| {
-                    // 检查是否有变化
-                    let has_change = this.tasks.len() != tasks.len()
-                        || this.tasks.iter().zip(tasks.iter()).any(|(a, b)| {
-                            a.id != b.id
-                                || a.progress != b.progress
-                                || a.state != b.state
-                                || a.speed != b.speed
-                                || a.downloaded_bytes != b.downloaded_bytes
-                                || a.total_bytes != b.total_bytes
-                                || a.title != b.title
-                                || a.output_path != b.output_path
-                        });
-
-                    if has_change {
-                        this.tasks = tasks;
-                        cx.notify();
-                    }
-                    true
-                });
-
-                if should_continue.is_err() {
-                    // 组件已销毁，退出循环
-                    break;
-                }
-            }
-        })
-        .detach();
-
-        page
+            state: gpui::ListState::new(0, ListAlignment::Top, px(200.0)),
+            layout: Vec::new(),
+            _listener: listener,
+        }
     }
 
     /// 刷新任务列表
@@ -156,34 +129,38 @@ impl TasksPage {
     /// 设置筛选器
     fn set_filter(&mut self, filter: TaskFilter, cx: &mut Context<Self>) {
         self.filter = filter;
+        self.layout.clear();
+        self.state.reset(0);
         cx.notify();
     }
 
     /// 获取筛选后的任务列表
-    fn filtered_tasks(&self) -> Vec<&TaskStatus> {
+    fn filtered_tasks(&self) -> impl Iterator<Item = &TaskStatus> {
         self.tasks
             .iter()
-            .filter(|task| match self.filter {
-                TaskFilter::All => true,
-                TaskFilter::Downloading => {
-                    matches!(
-                        task.state,
-                        TaskState::Downloading
-                            | TaskState::Merging
-                            | TaskState::Paused
-                            | TaskState::Queued
-                    )
-                }
-                TaskFilter::Completed => {
-                    matches!(task.state, TaskState::Completed)
-                }
-                TaskFilter::Failed => matches!(task.state, TaskState::Failed(_)),
-                TaskFilter::Cancelled => matches!(task.state, TaskState::Cancelled),
-            })
-            .collect()
+            .filter(|task| Self::matches_filter(self.filter, task))
     }
 
-    /// 重复点击只发出一次请求；错误保持可见并允许再次操作。
+    fn matches_filter(filter: TaskFilter, task: &TaskStatus) -> bool {
+        match filter {
+            TaskFilter::All => true,
+            TaskFilter::Downloading => {
+                matches!(
+                    task.state,
+                    TaskState::Downloading
+                        | TaskState::Merging
+                        | TaskState::Paused
+                        | TaskState::Queued
+                )
+            }
+            TaskFilter::Completed => {
+                matches!(task.state, TaskState::Completed)
+            }
+            TaskFilter::Failed => matches!(task.state, TaskState::Failed(_)),
+            TaskFilter::Cancelled => matches!(task.state, TaskState::Cancelled),
+        }
+    }
+
     fn run_task_action(
         &mut self,
         id: TaskId,
@@ -368,26 +345,19 @@ impl TasksPage {
 
 impl Render for TasksPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let filtered_tasks = self.filtered_tasks();
-        let task_count = filtered_tasks.len();
-        let is_empty = task_count == 0;
+        let is_empty = self.filtered_tasks().next().is_none();
 
         div()
             .id("tasks-page")
             .size_full()
-            .overflow_y_scroll()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .p_6()
-                    .gap_4()
-                    .child(self.render_header(cx))
-                    .child(self.render_filter_bar(cx))
-                    .when(is_empty, |this| this.child(self.render_empty_state(cx)))
-                    .when(!is_empty, |this| this.child(self.render_task_list(cx))),
-            )
+            .flex()
+            .flex_col()
+            .gap_4()
+            .p_6()
+            .child(self.render_header(cx))
+            .child(self.render_filter_bar(cx))
+            .when(is_empty, |view| view.child(self.render_empty_state(cx)))
+            .when(!is_empty, |view| view.child(self.render_task_list(cx)))
     }
 }
 
@@ -545,41 +515,71 @@ impl TasksPage {
             )
     }
 
-    fn render_task_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let filtered_tasks = self.filtered_tasks();
+    fn render_task_list(&mut self, cx: &mut Context<Self>) -> gpui::List {
+        let indices: Vec<_> = self
+            .tasks
+            .iter()
+            .enumerate()
+            .filter_map(|(index, task)| Self::matches_filter(self.filter, task).then_some(index))
+            .collect();
+        let layout: Vec<_> = indices
+            .iter()
+            .map(|index| {
+                let task = &self.tasks[*index];
+                (task.id, std::mem::discriminant(&task.state))
+            })
+            .collect();
+        if self.layout != layout {
+            let scroll = self.state.logical_scroll_top();
+            self.state.reset(indices.len());
+            self.state.scroll_to(scroll);
+            self.layout = layout;
+        }
+        let page = cx.entity().downgrade();
+        gpui::list(self.state.clone(), move |index, _, cx| {
+            page.update(cx, |page, cx| {
+                indices
+                    .get(index)
+                    .and_then(|index| page.tasks.get(*index))
+                    .map(|task| page.render_task_row(task, cx))
+            })
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| div().into_any_element())
+        })
+        .flex_1()
+        .min_h_0()
+        .w_full()
+    }
 
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .children(filtered_tasks.into_iter().map(|task| {
-                let task_id = task.id;
-                let task_clone = task.clone();
+    fn render_task_row(&self, task: &TaskStatus, cx: &mut Context<Self>) -> AnyElement {
+        let task_id = task.id;
+        let task_clone = task.clone();
 
-                TaskItem::new(task.clone())
-                    .pending(self.clearing || self.pending_tasks.contains(&task_id))
-                    .on_pause(cx.listener(move |this, _, window, cx| {
-                        this.run_task_action(task_id, TaskAction::Pause, window, cx);
-                    }))
-                    .on_resume(cx.listener(move |this, _, window, cx| {
-                        this.run_task_action(task_id, TaskAction::Resume, window, cx);
-                    }))
-                    .on_retry(cx.listener(move |this, _, window, cx| {
-                        this.run_task_action(task_id, TaskAction::Retry, window, cx);
-                    }))
-                    .on_cancel(cx.listener(move |this, _, window, cx| {
-                        this.confirm_task_action(task_id, TaskAction::Cancel, window, cx);
-                    }))
-                    .on_delete(cx.listener(move |this, _, window, cx| {
-                        this.confirm_task_action(task_id, TaskAction::Delete, window, cx);
-                    }))
-                    .on_open_folder(cx.listener({
-                        let task = task_clone.clone();
-                        move |this, _, _, _| {
-                            this.open_folder(&task);
-                        }
-                    }))
+        let row = TaskItem::new(task.clone())
+            .pending(self.clearing || self.pending_tasks.contains(&task_id))
+            .on_pause(cx.listener(move |this, _, window, cx| {
+                this.run_task_action(task_id, TaskAction::Pause, window, cx);
             }))
+            .on_resume(cx.listener(move |this, _, window, cx| {
+                this.run_task_action(task_id, TaskAction::Resume, window, cx);
+            }))
+            .on_retry(cx.listener(move |this, _, window, cx| {
+                this.run_task_action(task_id, TaskAction::Retry, window, cx);
+            }))
+            .on_cancel(cx.listener(move |this, _, window, cx| {
+                this.confirm_task_action(task_id, TaskAction::Cancel, window, cx);
+            }))
+            .on_delete(cx.listener(move |this, _, window, cx| {
+                this.confirm_task_action(task_id, TaskAction::Delete, window, cx);
+            }))
+            .on_open_folder(cx.listener({
+                let task = task_clone.clone();
+                move |this, _, _, _| {
+                    this.open_folder(&task);
+                }
+            }));
+        div().pb_2().child(row).into_any_element()
     }
 }
 

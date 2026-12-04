@@ -31,6 +31,57 @@ bundler = load("magekit_uv_bundler", ROOT / "build_support" / "bundle_uv.py")
 
 
 class ContractTests(unittest.TestCase):
+    def test_douyu_resolves_mobile_and_topic_aliases_before_loading_the_plugin(self):
+        for url in ("https://m.douyu.com/6657?dyshid=abc",
+                    "https://www.douyu.com/topic/6657?dyshid=abc",
+                    "https://www.douyu.com/topic/game?rid=6657&dyshid=abc"):
+            with self.subTest(url=url):
+                session = Mock()
+                plugin_url = "https://www.douyu.com/6979222?dyshid=abc"
+                session.http.get.return_value.text = 'player.getLegacyFirstStream({ roomID: 6979222, nonce: "xyz" })'
+                session.resolve_url.return_value = ("douyu", Mock(), plugin_url)
+                with patch.object(worker, "make_session", return_value=session):
+                    worker.resolve({"url": url})
+                session.http.get.assert_called_once_with("https://www.douyu.com/6657", headers={"Referer": "https://www.douyu.com/6657"})
+                session.resolve_url.assert_called_once_with(plugin_url, follow_redirect=False)
+
+    def test_douyu_numeric_alias_without_a_player_does_not_fall_back_to_another_room(self):
+        session = Mock()
+        session.http.get.return_value.text = '<a href="https://www.douyu.com/6979222">Recommended room</a>'
+        with patch.object(worker, "make_session", return_value=session):
+            with self.assertRaises(worker.DouyuRoomError):
+                worker.resolve({"url": "https://www.douyu.com/6657"})
+        session.resolve_url.assert_not_called()
+        session.http.close.assert_called_once()
+
+    def test_douyu_status_probe_distinguishes_live_offline_and_replay_without_fetching_streams(self):
+        for show_status, loop, expected in ((1, 0, "Live"), ("2", 0, "Offline"), ("1", "1", "Playback")):
+            with self.subTest(status=expected):
+                session = Mock()
+                plugin = Mock(session=session, match={"rid": "6979222"}, url="https://www.douyu.com/6979222")
+                session.http.get.return_value.json.return_value = {"room": {
+                    "show_status": show_status, "videoLoop": loop, "room_id": 6979222,
+                    "nickname": "Streamer", "room_name": "Title",
+                }}
+                with patch.object(worker, "resolve", return_value=(session, "douyu", plugin)), \
+                     patch.object(worker, "plugin_streams") as streams, patch.object(worker, "emit") as emit:
+                    worker.probe({"url": "https://m.douyu.com/6657", "status_only": True, "fetch_cover": False})
+                streams.assert_not_called()
+                self.assertEqual(emit.call_args.kwargs["room"]["status"], expected)
+                self.assertEqual(emit.call_args.kwargs["room"]["room_id"], "6979222")
+
+    def test_douyu_missing_media_in_a_live_room_is_a_source_failure(self):
+        session = Mock()
+        plugin = Mock(session=session, match={"rid": "6979222"}, url="https://www.douyu.com/6979222")
+        session.http.get.return_value.json.return_value = {"room": {"show_status": 1, "room_id": 6979222}}
+        with patch.object(worker, "resolve", return_value=(session, "douyu", plugin)), \
+             patch.object(worker, "plugin_streams", return_value={}), patch.object(worker, "signal"), \
+             patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            self.assertEqual(worker.pull({"url": plugin.url}), worker.FAILED)
+            event = json.loads(stderr.getvalue().removeprefix("MAGEKIT_ERROR:"))
+            self.assertEqual(event["stage"], "select")
+            self.assertEqual(event["exception"], "DouyuRoomError")
+
     def test_cookie_domain_boundary(self):
         self.assertTrue(worker.matching_domain("play.sooplive.co.kr", "sooplive.co.kr"))
         self.assertFalse(worker.matching_domain("sooplive.co.kr.evil.test", "sooplive.co.kr"))

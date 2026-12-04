@@ -12,6 +12,7 @@ pub mod direct;
 pub mod ffmpeg;
 pub mod hls_dash;
 pub mod ytdlp;
+mod ytdlp_output;
 
 /// 下载器接口
 #[async_trait]

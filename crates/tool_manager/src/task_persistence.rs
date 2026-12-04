@@ -120,7 +120,10 @@ impl PersistedTasks {
             .filter(|task| {
                 matches!(
                     task.status.state,
-                    TaskState::Queued | TaskState::Downloading | TaskState::Paused
+                    TaskState::Queued
+                        | TaskState::Downloading
+                        | TaskState::Merging
+                        | TaskState::Paused
                 )
             })
             .collect()
@@ -179,21 +182,8 @@ pub struct TaskPersistence {
 impl TaskPersistence {
     /// 创建新的持久化管理器
     pub fn new() -> ToolManagerResult<Self> {
-        let mut tasks = PersistedTasks::load()?;
-
-        // 启动时清理：去重（保留最新任务）
-        let dedup_count = tasks.deduplicate_by_url();
-        if dedup_count > 0 {
-            tracing::info!("🧹 清理了 {} 个重复任务", dedup_count);
-        }
-
-        // 只有发生去重时才保存；加载失败时绝不能写入空列表。
-        if dedup_count > 0 {
-            tasks.save()?;
-        }
-
         Ok(Self {
-            tasks,
+            tasks: PersistedTasks::load()?,
             auto_save: true,
         })
     }
@@ -226,8 +216,32 @@ impl TaskPersistence {
         Ok(())
     }
 
-    /// 重启任务的参数、预算和状态一起保存，保存失败时保留旧记录。
-    pub(crate) fn store_restarted_task(
+    /// 批量任务共用一次原子写入，保存失败时撤销内存中的改动。
+    pub(crate) fn add_tasks(&mut self, tasks: Vec<PersistedTask>) -> ToolManagerResult<()> {
+        let previous: Vec<_> = tasks
+            .into_iter()
+            .map(|task| {
+                let id = task.status.id;
+                (id, self.tasks.tasks.insert(id, task))
+            })
+            .collect();
+        if self.auto_save
+            && let Err(error) = self.tasks.save()
+        {
+            for (id, task) in previous.into_iter().rev() {
+                if let Some(task) = task {
+                    self.tasks.tasks.insert(id, task);
+                } else {
+                    self.tasks.tasks.remove(&id);
+                }
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// 将执行参数、重试预算和状态一起保存，失败时保留旧记录。
+    pub(crate) fn store_task_plan(
         &mut self,
         status: TaskStatus,
         retry_count: u32,

@@ -1,16 +1,20 @@
+mod plan;
+
 use crate::download_adapter::TaskProgressCallback;
-use crate::downloader::{DownloadProgress, VideoDownloader};
+use crate::downloader::VideoDownloader;
 use crate::error::{DownloadError, DownloadResult, ToolManagerResult};
 use crate::storage::ToolStorage;
-use crate::task_persistence::TaskPersistence;
+use crate::task_persistence::{PersistedTask, TaskPersistence};
 use crate::task_queue::{QueueStats, QueuedTask, TaskPriority, TaskQueue};
 use crate::{config::ConfigManager, updater::UpdateInfo};
 use download::{DownloadClient, DownloadStrategy};
 use magekit_shared::{
-    DownloadOptions, PlatformCookie, TaskId, TaskState, TaskStatus, TaskUpdate, VideoInfo,
+    ChannelVideoEntry, DownloadOptions, PlatformCookie, TaskId, TaskState, TaskStatus, TaskUpdate,
+    VideoInfo,
 };
 use magekit_shared::{UpdateChannel, generate_output_path, normalize_url, resolve_yt_dlp_path};
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock, Semaphore, broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -52,6 +56,7 @@ pub struct ToolManager {
 pub struct TaskHandle {
     /// 每次执行的身份，防止旧任务在暂停/恢复后覆盖新状态。
     run_id: Uuid,
+    run_lock: Arc<Mutex<()>>,
     pub status: TaskStatus,
     pub cancel_tx: Option<mpsc::Sender<()>>,
     /// 重试次数
@@ -62,6 +67,15 @@ pub struct TaskHandle {
     pub options: Option<DownloadOptions>,
     /// 原始 cookies（用于恢复下载）
     pub cookies: Option<Vec<PlatformCookie>>,
+}
+
+struct ScheduledDownload {
+    status: TaskStatus,
+    run_id: Uuid,
+    run_lock: Arc<Mutex<()>>,
+    options: DownloadOptions,
+    cookies: Option<Vec<PlatformCookie>>,
+    cancel_rx: mpsc::Receiver<()>,
 }
 
 /// 工具管理器事件
@@ -261,239 +275,238 @@ impl ToolManager {
                 .map_err(DownloadError::ToolManager)?;
         }
 
-        // 每次下载都创建新任务（使用新的 UUID）
-        let task_id = Uuid::new_v4();
-
-        // 创建任务状态（标题优先使用 options.task_title）
-        let mut task_status =
-            TaskStatus::new(task_id, normalized_url.clone(), options.task_title.clone());
-        task_status.state = TaskState::Queued;
-
-        // 获取视频信息（如果未提供）
         let video_info = match video_info {
             Some(info) => info,
             None => self.get_video_info(&normalized_url, cookies).await?,
         };
+        let mut status =
+            TaskStatus::new(Uuid::new_v4(), normalized_url, options.task_title.clone());
+        apply_video_info(&mut status, &mut options, &video_info)?;
+        let mut ids = self
+            .register_downloads(vec![(status, options)], cookies)
+            .await?;
+        Ok(ids.pop().expect("单条下载必须返回一个任务 ID"))
+    }
 
-        let platform_hint = platform_hint_from_url(&normalized_url);
+    /// 批量任务先持久化入队，再使用下载并发名额逐个解析和执行。
+    pub async fn enqueue_channel_downloads(
+        &self,
+        entries: Vec<ChannelVideoEntry>,
+        mut options: DownloadOptions,
+        cookies: Option<&[PlatformCookie]>,
+    ) -> DownloadResult<Vec<TaskId>> {
+        options.resolve_before_download = true;
+        let downloads = entries
+            .into_iter()
+            .map(|entry| {
+                let status =
+                    TaskStatus::new(Uuid::new_v4(), normalize_url(&entry.url), Some(entry.title));
+                (status, options.clone())
+            })
+            .collect();
+        self.register_downloads(downloads, cookies).await
+    }
 
-        // 如果解析器提供了直链，且用户选择的格式对应直链，则优先走直链下载（避免 yt-dlp）
-        //
-        // 额外支持“视频+音频”直链合并（例如 Bilibili DASH：bili_vqn120+bili_a30280）。
-        // 需要在“单直链兜底逻辑”之前处理，否则会误触发 best direct fallback。
-        // 注意：YouTube（googlevideo）直链通常依赖特定 headers/UA 且 URL 易过期，
-        // 用 ffmpeg 直接拉流也更容易触发 TLS/EOF 等问题；因此默认强制走 yt-dlp。
-        if platform_hint != Some("youtube")
-            && options.download_url.is_none()
-            && options.ffmpeg_url.is_none()
-        {
-            if let Some((video_url, audio_url)) =
-                try_select_direct_merge_pair(&options.format_id, &video_info.formats)
-            {
-                options.ffmpeg_url = Some(video_url);
-                options.ffmpeg_args = vec![
-                    "-i".to_string(),
-                    audio_url,
-                    "-map".to_string(),
-                    "0:v:0".to_string(),
-                    "-map".to_string(),
-                    "1:a:0".to_string(),
-                    "-shortest".to_string(),
-                ];
+    async fn register_downloads(
+        &self,
+        mut downloads: Vec<(TaskStatus, DownloadOptions)>,
+        cookies: Option<&[PlatformCookie]>,
+    ) -> DownloadResult<Vec<TaskId>> {
+        if downloads.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let cookies = cookies.map(<[PlatformCookie]>::to_vec);
+        let mut persistence = self.persistence.clone().lock_owned().await;
+        let mut tasks = self.tasks.write().await;
+        for (status, _) in &mut downloads {
+            if let Some(path) = &status.output_path {
+                status.output_path =
+                    Some(reserve_output_path(path, status.id, &tasks, &persistence)?);
             }
         }
-        if platform_hint != Some("youtube")
-            && options.download_url.is_none()
-            && options.ffmpeg_url.is_none()
-        {
-            // 若用户只选了“仅视频”的 DASH 直链（无音频），则自动挑选最优音频并用 ffmpeg 合并，
-            // 避免把 fMP4 分段当作 mp4 直下导致“文件无法播放”。
-            if let Some(selected) = video_info
-                .formats
-                .iter()
-                .find(|f| f.format_id == options.format_id)
-            {
-                let is_video_only = selected
-                    .vcodec
-                    .as_ref()
-                    .map(|s| !s.is_empty() && s != "none")
-                    .unwrap_or(false)
-                    && selected
-                        .acodec
-                        .as_ref()
-                        .map(|s| !s.is_empty() && s != "none")
-                        .unwrap_or(false)
-                        == false;
-                if is_video_only {
-                    if let (Some(video_url), Some(best_audio)) = (
-                        selected.download_url.clone(),
-                        select_best_audio_only_format(&video_info.formats),
-                    ) {
-                        if let Some(audio_url) = best_audio.download_url.clone() {
-                            options.ffmpeg_url = Some(video_url);
-                            options.ffmpeg_args = vec![
-                                "-i".to_string(),
-                                audio_url,
-                                "-map".to_string(),
-                                "0:v:0".to_string(),
-                                "-map".to_string(),
-                                "1:a:0".to_string(),
-                                "-shortest".to_string(),
-                            ];
-                        }
-                    }
-                }
-            }
+        let records = downloads
+            .iter()
+            .map(|(status, options)| PersistedTask {
+                status: status.clone(),
+                retry_count: 0,
+                max_retries: self.max_retries,
+                options: Some(options.clone()),
+                cookies: cookies.clone(),
+            })
+            .collect();
+        tokio::task::spawn_blocking(move || persistence.add_tasks(records))
+            .await
+            .map_err(|error| DownloadError::internal(error.to_string()))?
+            .map_err(DownloadError::ToolManager)?;
 
-            if let Some(url) = video_info
-                .formats
-                .iter()
-                .find(|f| f.format_id == options.format_id)
-                .and_then(|f| f.download_url.clone())
-            {
-                options.download_url = Some(url);
-            } else if let Some(best) = select_best_direct_format(&video_info.formats) {
-                // UI 可能传入 yt-dlp 风格的 format 字符串；如果解析器已提供直链格式，
-                // 则直接选取“最高分辨率”的直链格式作为兜底，避免走 yt-dlp。
-                let best_is_video_only = best
-                    .vcodec
-                    .as_ref()
-                    .map(|s| !s.is_empty() && s != "none")
-                    .unwrap_or(false)
-                    && best
-                        .acodec
-                        .as_ref()
-                        .map(|s| !s.is_empty() && s != "none")
-                        .unwrap_or(false)
-                        == false;
-
-                if best_is_video_only {
-                    if let Some(audio) = select_best_audio_only_format(&video_info.formats) {
-                        if let (Some(video_url), Some(audio_url)) =
-                            (best.download_url.clone(), audio.download_url.clone())
-                        {
-                            options.ffmpeg_url = Some(video_url);
-                            options.ffmpeg_args = vec![
-                                "-i".to_string(),
-                                audio_url,
-                                "-map".to_string(),
-                                "0:v:0".to_string(),
-                                "-map".to_string(),
-                                "1:a:0".to_string(),
-                                "-shortest".to_string(),
-                            ];
-                        }
-                    }
-                }
-
-                if options.ffmpeg_url.is_none() {
-                    options.format_id = best.format_id.clone();
-                    options.download_url = best.download_url.clone();
-                }
-            }
-        }
-        if task_status.title.is_none() {
-            task_status.title = Some(video_info.title.clone());
-        }
-        let title_for_path = task_status
-            .title
-            .clone()
-            .unwrap_or_else(|| video_info.title.clone());
-
-        let output_path = generate_output_path(&options.output_path, &title_for_path, {
-            let format_id = options.format_id.as_str();
-            let primary_id = format_id
-                .split_once('+')
-                .map(|(l, _)| l)
-                .unwrap_or(format_id);
-            video_info
-                .formats
-                .iter()
-                .find(|f| f.format_id == primary_id)
-                .map(|f| f.ext.as_str())
-                .unwrap_or("mp4")
-        })
-        .map_err(|e| DownloadError::internal(e.to_string()))?;
-
-        task_status.output_path = Some(output_path.clone());
-
-        // 创建任务句柄
-        let (cancel_tx, cancel_rx) = mpsc::channel(1);
-        let run_id = Uuid::new_v4();
-        let cookies_owned: Option<Vec<PlatformCookie>> = cookies.map(|c| c.to_vec());
-        let task_handle = TaskHandle {
-            run_id,
-            status: task_status.clone(),
-            cancel_tx: Some(cancel_tx),
-            retry_count: 0,
-            max_retries: self.max_retries,
-            options: Some(options.clone()),
-            cookies: cookies_owned.clone(),
-        };
-
-        // 存储任务
-        {
-            let mut tasks = self.tasks.write().await;
-            tasks.insert(task_id, task_handle);
-        }
-
-        // 持久化任务（包含下载选项和 cookies，以便恢复）
-        {
-            let mut persistence = self.persistence.lock().await;
-            let _ = persistence.add_task(
-                task_status.clone(),
-                self.max_retries,
-                Some(options.clone()),
-                cookies_owned.clone(),
+        let mut runs = Vec::with_capacity(downloads.len());
+        for (status, options) in downloads {
+            let run_id = Uuid::new_v4();
+            let run_lock = Arc::new(Mutex::new(()));
+            let (cancel_tx, cancel_rx) = mpsc::channel(1);
+            tasks.insert(
+                status.id,
+                TaskHandle {
+                    run_id,
+                    run_lock: run_lock.clone(),
+                    status: status.clone(),
+                    cancel_tx: Some(cancel_tx),
+                    retry_count: 0,
+                    max_retries: self.max_retries,
+                    options: Some(options.clone()),
+                    cookies: cookies.clone(),
+                },
             );
+            runs.push(ScheduledDownload {
+                status,
+                run_id,
+                run_lock,
+                options,
+                cookies: cookies.clone(),
+                cancel_rx,
+            });
         }
+        drop(tasks);
 
-        // 发送任务创建事件
-        self.broadcast_event(ToolManagerEvent::TaskUpdate(TaskUpdate::Created(
-            task_status,
-        )));
+        let statuses: Vec<_> = runs.iter().map(|run| run.status.clone()).collect();
+        let ids = statuses.iter().map(|status| status.id).collect();
+        let event = match statuses.as_slice() {
+            [only] => TaskUpdate::Created(only.clone()),
+            _ => TaskUpdate::BatchCreated(statuses),
+        };
+        self.broadcast_event(ToolManagerEvent::TaskUpdate(event));
+        for run in runs {
+            self.schedule_download(run);
+        }
+        Ok(ids)
+    }
 
-        // 启动下载任务（使用新架构 + 并发控制）
+    fn schedule_download(&self, run: ScheduledDownload) {
+        let ScheduledDownload {
+            mut status,
+            run_id,
+            run_lock,
+            mut options,
+            cookies,
+            mut cancel_rx,
+        } = run;
+        let task_id = status.id;
+        let downloader = self.downloader.clone();
         let download_client = self.download_client.clone();
         let download_semaphore = self.download_semaphore.clone();
         let tasks = self.tasks.clone();
         let event_tx = self.event_tx.clone();
         let persistence = self.persistence.clone();
-        let url_clone = url.to_string();
-
         tokio::spawn(async move {
-            let _permit = match download_semaphore.acquire_owned().await {
-                Ok(p) => p,
-                Err(_) => return,
+            // 暂停后立即恢复时，等旧执行退出再继续使用该任务的断点。
+            let _task_guard = tokio::select! {
+                _ = cancel_rx.recv() => return,
+                guard = run_lock.lock() => guard,
             };
-
-            // 如果任务在排队期间已被取消，则不再启动下载
-            let cancelled = {
+            let _permit = tokio::select! {
+                _ = cancel_rx.recv() => return,
+                Ok(permit) = download_semaphore.acquire() => permit,
+                else => return,
+            };
+            let is_current = {
                 let guard = tasks.read().await;
-                !guard.get(&task_id).is_some_and(|task| {
-                    task.run_id == run_id
-                        && !matches!(task.status.state, TaskState::Paused | TaskState::Cancelled)
+                guard.get(&task_id).is_some_and(|task| {
+                    task.run_id == run_id && task.status.state == TaskState::Queued
                 })
             };
-            if cancelled {
+            if !is_current {
                 return;
+            }
+
+            let needs_resolution = options.resolve_before_download;
+            let prepare = async {
+                if needs_resolution {
+                    let info = downloader
+                        .get_video_info(&status.url, cookies.as_deref())
+                        .await?;
+                    apply_video_info(&mut status, &mut options, &info)?;
+                    options.resolve_before_download = false;
+                }
+                Ok::<_, DownloadError>(())
+            };
+            let result = tokio::select! {
+                biased;
+                _ = cancel_rx.recv() => return,
+                result = prepare => result,
+            };
+
+            let prepare = async {
+                result?;
+                let mut history = persistence.lock().await;
+                let mut live = tasks.write().await;
+                if !live.get(&task_id).is_some_and(|task| {
+                    task.run_id == run_id && task.status.state == TaskState::Queued
+                }) {
+                    return Ok(false);
+                }
+                if let Some(path) = &status.output_path {
+                    status.output_path = Some(reserve_output_path(path, task_id, &live, &history)?);
+                }
+                let task = live.get_mut(&task_id).expect("刚刚已确认任务身份");
+                if task.status.output_path != status.output_path
+                    || (needs_resolution && status.output_path.is_some())
+                {
+                    // 固定路径与选定媒体一起保存，让暂停后仍能续传同一个资源。
+                    history
+                        .store_task_plan(
+                            status.clone(),
+                            task.retry_count,
+                            task.max_retries,
+                            options.clone(),
+                            cookies.clone(),
+                        )
+                        .map_err(DownloadError::ToolManager)?;
+                    task.status.output_path = status.output_path.clone();
+                }
+                if needs_resolution {
+                    task.options = Some(options.clone());
+                }
+                Ok::<_, DownloadError>(true)
+            }
+            .await;
+            match prepare {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(error) => {
+                    let message = error.to_string();
+                    let mut history = persistence.lock().await;
+                    if let Some(failed) =
+                        Self::update_task_for_run(&tasks, task_id, run_id, |status| {
+                            status.state = TaskState::Failed(message.clone());
+                            status.completed_at = Some(std::time::SystemTime::now());
+                        })
+                        .await
+                    {
+                        if let Err(error) = history.update_task_status(task_id, failed) {
+                            tracing::error!("无法保存下载准备失败状态: {error}");
+                        }
+                        let _ = event_tx.send(ToolManagerEvent::TaskUpdate(TaskUpdate::Failed(
+                            task_id, message,
+                        )));
+                    }
+                    return;
+                }
             }
             Self::run_download_task_new(
                 task_id,
                 run_id,
-                url_clone,
+                status.url,
                 options,
                 download_client,
                 tasks,
                 event_tx,
                 persistence,
                 cancel_rx,
-                cookies_owned,
+                cookies,
             )
             .await;
         });
-
-        Ok(task_id)
     }
 
     /// 暂停下载任务
@@ -546,6 +559,16 @@ impl ToolManager {
         self.restart_download(task_id, false).await
     }
 
+    /// 启动时恢复中断任务，无法调度时将其送回可操作的失败列表。
+    pub async fn recover_interrupted_download(&self, task_id: TaskId) -> DownloadResult<()> {
+        if let Err(error) = self.resume_download(task_id).await {
+            self.update_task_state(task_id, TaskState::Failed(error.to_string()))
+                .await?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// 恢复与重试共享真实执行器，避免写入没有消费者的旧 TaskQueue。
     async fn restart_download(&self, task_id: TaskId, retry: bool) -> DownloadResult<()> {
         let operation = if retry { "retry" } else { "resume" };
@@ -564,6 +587,7 @@ impl ToolManager {
             max_retries,
             previous_status,
             previous_retry_count,
+            run_lock,
         ) = {
             let mut tasks = self.tasks.write().await;
             let task = match tasks.entry(task_id) {
@@ -572,6 +596,7 @@ impl ToolManager {
                     let saved = saved.ok_or_else(|| DownloadError::task_not_found(task_id))?;
                     entry.insert(TaskHandle {
                         run_id: Uuid::new_v4(),
+                        run_lock: Arc::default(),
                         status: saved.status,
                         cancel_tx: None,
                         retry_count: saved.retry_count,
@@ -589,6 +614,7 @@ impl ToolManager {
                     task.status.state,
                     TaskState::Queued
                         | TaskState::Downloading
+                        | TaskState::Merging
                         | TaskState::Paused
                         | TaskState::Failed(_)
                 ) && (task.cancel_tx.is_none()
@@ -634,11 +660,12 @@ impl ToolManager {
                 task.max_retries,
                 previous_status,
                 previous_retry_count,
+                task.run_lock.clone(),
             )
         };
 
         // 计数与状态一并保存；写入失败时不启动下载，也不消耗重试次数。
-        let persisted = self.persistence.lock().await.store_restarted_task(
+        let persisted = self.persistence.lock().await.store_task_plan(
             status.clone(),
             retry_count,
             max_retries,
@@ -663,40 +690,13 @@ impl ToolManager {
             TaskState::Queued,
         )));
 
-        let download_client = self.download_client.clone();
-        let download_semaphore = self.download_semaphore.clone();
-        let tasks = self.tasks.clone();
-        let event_tx = self.event_tx.clone();
-        let persistence = self.persistence.clone();
-        let url = status.url;
-        tokio::spawn(async move {
-            let _permit = match download_semaphore.acquire_owned().await {
-                Ok(permit) => permit,
-                Err(_) => return,
-            };
-            let can_start = {
-                let guard = tasks.read().await;
-                guard.get(&task_id).is_some_and(|task| {
-                    task.run_id == run_id
-                        && !matches!(task.status.state, TaskState::Paused | TaskState::Cancelled)
-                })
-            };
-            if !can_start {
-                return;
-            }
-            Self::run_download_task_new(
-                task_id,
-                run_id,
-                url,
-                options,
-                download_client,
-                tasks,
-                event_tx,
-                persistence,
-                cancel_rx,
-                cookies,
-            )
-            .await;
+        self.schedule_download(ScheduledDownload {
+            status,
+            run_id,
+            run_lock,
+            options,
+            cookies,
+            cancel_rx,
         });
         tracing::info!(
             "▶️ Task {} {} scheduled (retry {}/{})",
@@ -760,7 +760,7 @@ impl ToolManager {
 
     /// 获取所有任务状态（包括持久化的任务）
     ///
-    /// 按 URL 去重，保留最新的任务（基于创建时间）
+    /// 同一链接的不同格式或输出属于独立任务，按任务 ID 合并内存和历史。
     pub async fn get_all_tasks(&self) -> Vec<TaskStatus> {
         let mut all_tasks: HashMap<TaskId, TaskStatus> = HashMap::new();
 
@@ -777,21 +777,7 @@ impl ToolManager {
             all_tasks.insert(*task_id, task_handle.status.clone());
         }
 
-        // 3. 按 URL 去重，保留最新的任务
-        let mut url_to_task: HashMap<String, TaskStatus> = HashMap::new();
-        for task in all_tasks.into_values() {
-            let url = task.url.clone();
-            if let Some(existing) = url_to_task.get(&url) {
-                // 比较创建时间，保留更新的
-                if task.created_at > existing.created_at {
-                    url_to_task.insert(url, task);
-                }
-            } else {
-                url_to_task.insert(url, task);
-            }
-        }
-
-        url_to_task.into_values().collect()
+        all_tasks.into_values().collect()
     }
 
     /// 更新任务状态
@@ -831,20 +817,30 @@ impl ToolManager {
         // 尝试清理临时文件/缓存（不删除最终输出文件）
         let mut task_url = String::new();
         let mut output_path = None;
+        let mut output_dir = None;
 
         {
             let tasks = self.tasks.read().await;
             if let Some(t) = tasks.get(&task_id) {
                 task_url = t.status.url.clone();
                 output_path = t.status.output_path.clone();
+                output_dir = t
+                    .options
+                    .as_ref()
+                    .map(|options| options.output_path.clone());
             }
         }
 
-        if output_path.is_none() {
+        if output_path.is_none() || output_dir.is_none() {
             let persistence = self.persistence.lock().await;
             if let Some(t) = persistence.get_task(task_id) {
                 task_url = t.status.url.clone();
-                output_path = t.status.output_path.clone();
+                output_path = output_path.or_else(|| t.status.output_path.clone());
+                output_dir = output_dir.or_else(|| {
+                    t.options
+                        .as_ref()
+                        .map(|options| options.output_path.clone())
+                });
             }
         }
 
@@ -855,12 +851,39 @@ impl ToolManager {
                 .remove_task(task_id)
                 .map_err(|error| DownloadError::internal(error.to_string()))?;
         }
-        self.tasks.write().await.remove(&task_id);
+        let removed = self.tasks.write().await.remove(&task_id);
+        if let Some(task) = &removed {
+            if let Some(cancel) = &task.cancel_tx {
+                let _ = cancel.try_send(());
+            }
+            // 工作进程退出后再清理，防止其继续写入同一断点。
+            let _guard = task.run_lock.lock().await;
+        }
+
+        if let Some(directory) = output_dir {
+            let staged = download::utils::ytdlp_task_directory(&directory, task_id);
+            if let Err(error) = tokio::fs::remove_dir_all(&staged).await
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!("无法清理下载任务 {task_id} 的 yt-dlp 暂存目录: {error}");
+            }
+        }
 
         if let Some(output_path) = output_path {
-            // 直链/合并临时文件：<filename>.part
-            let part_path = download::utils::part_path_for_output(&output_path);
-            let _ = tokio::fs::remove_file(&part_path).await;
+            let prefix = download::utils::task_part_prefix(task_id);
+            if let Some(parent) = output_path.parent()
+                && let Ok(mut entries) = tokio::fs::read_dir(parent).await
+            {
+                while let Ok(Some(entry)) = entries.next_entry().await {
+                    let name = entry.file_name();
+                    if name
+                        .to_str()
+                        .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".part"))
+                    {
+                        let _ = tokio::fs::remove_file(entry.path()).await;
+                    }
+                }
+            }
 
             // HLS 缓存目录（新路径）
             if let Ok(url) = task_url.parse::<url::Url>() {
@@ -1043,16 +1066,15 @@ impl ToolManager {
         });
 
         // 更新任务状态为下载中
-        if Self::update_task_for_run(&tasks, task_id, run_id, |status| {
+        let Some(status) = Self::update_task_for_run(&tasks, task_id, run_id, |status| {
             status.state = TaskState::Downloading;
             status.started_at = Some(std::time::SystemTime::now());
         })
         .await
-        .is_none()
-        {
+        else {
             progress_handle.abort();
             return;
-        }
+        };
 
         // 广播状态变更
         let _ = event_tx.send(ToolManagerEvent::TaskUpdate(TaskUpdate::StateChanged(
@@ -1060,178 +1082,26 @@ impl ToolManager {
             TaskState::Downloading,
         )));
 
-        // 构建下载请求
-        let parsed_url = match url.parse::<url::Url>() {
-            Ok(u) => u,
-            Err(e) => {
-                tracing::error!("❌ 无效的 URL: {}", e);
-                let _ = event_tx.send(ToolManagerEvent::TaskUpdate(TaskUpdate::Failed(
-                    task_id,
-                    format!("无效的 URL: {}", e),
-                )));
-                return;
+        let result = match plan::download_request(
+            task_id,
+            &url,
+            &options,
+            status.output_path,
+            cookies.as_deref(),
+        ) {
+            Ok(request) => {
+                tracing::info!(
+                    url = %magekit_shared::redact_url_for_log(request.url.as_str()),
+                    strategy = ?request.strategy,
+                    output = ?request.output,
+                    "准备执行下载"
+                );
+                download_client
+                    .download(request, &callback, cancel_token)
+                    .await
             }
+            Err(error) => Err(error),
         };
-
-        // 解析 ffmpeg_args，提取 headers 和其他参数
-        let mut headers_map = std::collections::HashMap::new();
-        let mut other_ffmpeg_args = Vec::new();
-        let mut i = 0;
-        while i < options.ffmpeg_args.len() {
-            if options.ffmpeg_args[i] == "-headers" && i + 1 < options.ffmpeg_args.len() {
-                // 找到 -headers 参数，解析下一个参数（headers 字符串）
-                let headers_str = &options.ffmpeg_args[i + 1];
-                tracing::debug!("📝 解析 ffmpeg headers（值不记录）");
-
-                // 解析 headers 字符串（格式：Key: Value\r\nKey2: Value2\r\n）
-                for line in headers_str.split("\r\n") {
-                    let line = line.trim();
-                    if line.is_empty() {
-                        continue;
-                    }
-                    if let Some(pos) = line.find(':') {
-                        let key = line[..pos].trim().to_string();
-                        let value = line[pos + 1..].trim().to_string();
-                        headers_map.insert(key, value);
-                    }
-                }
-                tracing::info!("✅ 解析得到 {} 个 headers", headers_map.len());
-                i += 2; // 跳过 -headers 和 headers 字符串
-            } else {
-                // 其他参数保留
-                other_ffmpeg_args.push(options.ffmpeg_args[i].clone());
-                i += 1;
-            }
-        }
-
-        // 构建 tool_args（传递非 headers 的 ffmpeg 参数）
-        let mut tool_args = std::collections::HashMap::new();
-        if !other_ffmpeg_args.is_empty() {
-            // key 必须是 "ffmpeg"（参见 crates/download/src/downloader/ffmpeg.rs:59）
-            tool_args.insert("ffmpeg".to_string(), other_ffmpeg_args.clone());
-            tracing::debug!("📝 传递其他 ffmpeg 参数: {} 项", other_ffmpeg_args.len());
-        }
-
-        // 🔧 仅在会走 yt-dlp（Auto）时传递 format_id，避免 Direct/ffmpeg 场景产生误导日志
-        if options.download_url.is_none()
-            && options.ffmpeg_url.is_none()
-            && !options.format_id.is_empty()
-        {
-            let mut ytdlp_args = vec!["-f".to_string(), options.format_id.clone()];
-
-            // YouTube：优先尝试合并为 mp4；若编码不兼容则由下载层后处理转码为 H.264/AAC mp4。
-            if platform_hint_from_url(&url) == Some("youtube") && options.format_id.contains('+') {
-                ytdlp_args.push("--merge-output-format".to_string());
-                ytdlp_args.push("mp4".to_string());
-            }
-
-            tool_args.insert("ytdlp".to_string(), ytdlp_args.clone());
-            tracing::info!("📝 传递 yt-dlp 格式参数: {:?}", ytdlp_args);
-        }
-
-        // Direct/ffmpeg 策略时，下载目标应使用解析得到的真实资源 URL，而不是用户输入的页面/短链。
-        // 否则会把 HTML/跳转页落盘成 .mp4（表现为 moov atom not found / 无法播放）。
-        let download_target_url = if let Some(stream_url) = options.ffmpeg_url.as_deref() {
-            stream_url
-        } else if let Some(direct_url) = options.download_url.as_deref() {
-            direct_url
-        } else {
-            parsed_url.as_str()
-        };
-
-        let parsed_download_url: url::Url = match download_target_url.parse() {
-            Ok(u) => u,
-            Err(e) => {
-                tracing::error!("❌ 无法解析下载 URL: {} ({})", download_target_url, e);
-                let _ = event_tx.send(ToolManagerEvent::TaskUpdate(TaskUpdate::Failed(
-                    task_id,
-                    format!("无效的下载 URL: {}", e),
-                )));
-                return;
-            }
-        };
-
-        let platform_hint = platform_hint_from_url(&url);
-
-        // 对 Douyin 直链资源补齐必要的默认 headers，避免服务端返回 HTML/JSON。
-        if platform_hint == Some("douyin") {
-            headers_map.entry("User-Agent".to_string()).or_insert_with(|| {
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/90.0.4430.212 Safari/537.36".to_string()
-            });
-            headers_map
-                .entry("Referer".to_string())
-                .or_insert_with(|| "https://www.douyin.com/".to_string());
-            headers_map
-                .entry("Origin".to_string())
-                .or_insert_with(|| "https://www.douyin.com".to_string());
-        }
-        // Bilibili 直链通常要求 Referer/UA，否则可能 403 或返回非媒体内容。
-        if platform_hint == Some("bilibili") {
-            headers_map.entry("User-Agent".to_string()).or_insert_with(|| {
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36".to_string()
-            });
-            headers_map
-                .entry("Referer".to_string())
-                .or_insert_with(|| "https://www.bilibili.com/".to_string());
-            headers_map
-                .entry("Origin".to_string())
-                .or_insert_with(|| "https://www.bilibili.com".to_string());
-        }
-
-        let strategy = choose_download_strategy(&options);
-        let full_path = match strategy {
-            DownloadStrategy::Auto | DownloadStrategy::YtDlp => None,
-            _ => {
-                let tasks_guard = tasks.read().await;
-                tasks_guard
-                    .get(&task_id)
-                    .and_then(|handle| handle.status.output_path.clone())
-            }
-        };
-
-        let request = download::DownloadRequest {
-            url: parsed_download_url,
-            output: download::DownloadOutput {
-                directory: options.output_path.clone(),
-                template: options.output_template.clone(),
-                // yt-dlp 场景不使用 full_path，避免固定后缀导致生成 “.mp4.webm” 等迷惑文件名
-                full_path,
-            },
-            strategy,
-            extra: download::DownloadExtra {
-                headers: headers_map, // ✅ 传递解析后的 headers
-                cookie: magekit_extractor::cookies::build_cookie_header(
-                    platform_hint,
-                    cookies.as_deref(),
-                ),
-                query: Vec::new(),
-                tool_args, // ✅ 传递其他 ffmpeg 参数
-            },
-            timeout: None,
-            bandwidth_limit: None,
-            retries: download::RetryPolicy::default(),
-            resume: true,
-        };
-
-        // 🔧 添加详细的请求信息日志
-        tracing::info!("📦 准备执行下载:");
-        tracing::info!(
-            "  ├─ URL: {}",
-            magekit_shared::redact_url_for_log(request.url.as_str())
-        );
-        tracing::info!("  ├─ 策略: {:?}", request.strategy);
-        tracing::info!("  ├─ full_path: {:?}", request.output.full_path);
-        tracing::info!("  ├─ directory: {:?}", request.output.directory);
-        tracing::info!("  ├─ template: {:?}", request.output.template);
-        tracing::info!("  ├─ headers 数量: {}", request.extra.headers.len());
-        tracing::info!("  └─ tool_args 数量: {}", request.extra.tool_args.len());
-
-        // 执行下载
-        tracing::info!("🚀 调用 download_client.download()...");
-        let result = download_client
-            .download(request, &callback, cancel_token)
-            .await;
-        tracing::info!("✅ download_client.download() 返回");
 
         // 等待进度监控完成
         //
@@ -1325,176 +1195,6 @@ impl ToolManager {
         }
     }
 
-    /// 运行下载任务（旧架构 - 已废弃，保留用于兼容）
-    #[allow(dead_code)]
-    async fn run_download_task(
-        task_id: TaskId,
-        url: String,
-        options: DownloadOptions,
-        downloader: VideoDownloader,
-        tasks: Arc<RwLock<HashMap<TaskId, TaskHandle>>>,
-        event_tx: broadcast::Sender<ToolManagerEvent>,
-        persistence: Arc<Mutex<TaskPersistence>>,
-        mut cancel_rx: mpsc::Receiver<()>,
-        cookies: Option<Vec<PlatformCookie>>,
-    ) {
-        // 创建进度通道
-        let (progress_tx, mut progress_rx) = mpsc::channel(1000);
-
-        // 克隆用于进度监控
-        let tasks_for_progress = tasks.clone();
-        let event_tx_for_progress = event_tx.clone();
-        let persistence_for_progress = persistence.clone();
-
-        // 启动进度监控任务
-        let progress_handle = tokio::spawn(async move {
-            while let Some(progress) = progress_rx.recv().await {
-                match progress {
-                    DownloadProgress::Started { .. } => {
-                        let status =
-                            Self::update_task_in_map(&tasks_for_progress, task_id, |status| {
-                                status.state = TaskState::Downloading;
-                                status.started_at = Some(std::time::SystemTime::now());
-                            })
-                            .await;
-
-                        // 广播状态变更
-                        let _ = event_tx_for_progress.send(ToolManagerEvent::TaskUpdate(
-                            TaskUpdate::StateChanged(task_id, TaskState::Downloading),
-                        ));
-
-                        // 持久化
-                        if let Some(status) = status {
-                            let mut p = persistence_for_progress.lock().await;
-                            let _ = p.update_task_status(task_id, status);
-                        }
-                    }
-                    DownloadProgress::Progress {
-                        percent,
-                        speed,
-                        eta,
-                        downloaded_bytes,
-                        total_bytes,
-                        ..
-                    } => {
-                        let status =
-                            Self::update_task_in_map(&tasks_for_progress, task_id, |status| {
-                                status.progress = percent / 100.0; // 转换为 0-1 范围
-                                if let Some(s) = speed {
-                                    status.speed = Some(s);
-                                }
-                                status.eta = eta;
-                                if let Some(d) = downloaded_bytes {
-                                    status.downloaded_bytes = d;
-                                }
-                                if let Some(t) = total_bytes {
-                                    status.total_bytes = Some(t);
-                                }
-                            })
-                            .await;
-
-                        // 广播进度更新
-                        if let Some(s) = &status {
-                            let _ = event_tx_for_progress.send(ToolManagerEvent::TaskUpdate(
-                                TaskUpdate::Progress(
-                                    task_id,
-                                    s.progress,
-                                    s.downloaded_bytes,
-                                    s.total_bytes,
-                                    s.speed,
-                                    s.eta,
-                                ),
-                            ));
-                        }
-                    }
-                    DownloadProgress::Completed { output_path, .. } => {
-                        let status =
-                            Self::update_task_in_map(&tasks_for_progress, task_id, |status| {
-                                status.state = TaskState::Completed;
-                                status.progress = 1.0;
-                                status.completed_at = Some(std::time::SystemTime::now());
-                                status.output_path = Some(output_path.clone());
-
-                                // 获取文件大小
-                                if let Ok(metadata) = std::fs::metadata(&output_path) {
-                                    status.total_bytes = Some(metadata.len());
-                                    status.downloaded_bytes = metadata.len();
-                                }
-                            })
-                            .await;
-
-                        // 广播完成事件
-                        let _ = event_tx_for_progress.send(ToolManagerEvent::TaskUpdate(
-                            TaskUpdate::Completed(task_id, output_path),
-                        ));
-
-                        // 持久化
-                        if let Some(status) = status {
-                            let mut p = persistence_for_progress.lock().await;
-                            let _ = p.update_task_status(task_id, status);
-                        }
-
-                        tracing::info!("✅ 下载完成: {}", task_id);
-                        break;
-                    }
-                    DownloadProgress::Error { error, .. } => {
-                        let status =
-                            Self::update_task_in_map(&tasks_for_progress, task_id, |status| {
-                                status.state = TaskState::Failed(error.clone());
-                                status.completed_at = Some(std::time::SystemTime::now());
-                            })
-                            .await;
-
-                        // 广播失败事件
-                        let _ = event_tx_for_progress.send(ToolManagerEvent::TaskUpdate(
-                            TaskUpdate::Failed(task_id, error.clone()),
-                        ));
-
-                        // 持久化
-                        if let Some(status) = status {
-                            let mut p = persistence_for_progress.lock().await;
-                            let _ = p.update_task_status(task_id, status);
-                        }
-
-                        tracing::error!("❌ 下载失败: {} - {}", task_id, error);
-                        break;
-                    }
-                }
-            }
-        });
-
-        // 执行下载，同时监听取消信号
-        let download_result = tokio::select! {
-            result = downloader.start_download(task_id, &url, options, progress_tx, cookies.as_deref()) => {
-                result
-            }
-            _ = cancel_rx.recv() => {
-                tracing::info!("🛑 下载任务收到取消信号: {}", task_id);
-                Err(DownloadError::download_cancelled(&url))
-            }
-        };
-
-        // 等待进度监控任务完成
-        let _ = progress_handle.await;
-
-        // 处理下载结果（如果进度监控没有处理）
-        match &download_result {
-            Ok(output_path) => {
-                tracing::info!("✅ 下载任务完成: {} -> {:?}", task_id, output_path);
-            }
-            Err(e) => {
-                let error_msg = e.to_string();
-                // 检查是否是取消导致的
-                if error_msg.contains("cancelled") || error_msg.contains("取消") {
-                    // 取消状态已经在 cancel_download 中处理
-                    tracing::info!("🛑 下载任务已取消: {}", task_id);
-                } else {
-                    tracing::error!("❌ 下载任务失败: {} - {}", task_id, e);
-                }
-            }
-        }
-    }
-
     /// 仅当前执行可以更新状态；暂停/取消状态由用户操作拥有。
     async fn update_task_for_run<F>(
         tasks: &Arc<RwLock<HashMap<TaskId, TaskHandle>>>,
@@ -1514,24 +1214,6 @@ impl ToolManager {
         }
         updater(&mut task.status);
         Some(task.status.clone())
-    }
-
-    /// 在任务映射中更新任务状态，返回更新后的状态副本
-    async fn update_task_in_map<F>(
-        tasks: &Arc<RwLock<HashMap<TaskId, TaskHandle>>>,
-        task_id: TaskId,
-        updater: F,
-    ) -> Option<TaskStatus>
-    where
-        F: FnOnce(&mut TaskStatus),
-    {
-        let mut tasks_guard = tasks.write().await;
-        if let Some(task) = tasks_guard.get_mut(&task_id) {
-            updater(&mut task.status);
-            Some(task.status.clone())
-        } else {
-            None
-        }
     }
 
     /// 获取配置管理器
@@ -1683,6 +1365,7 @@ impl ToolManager {
                 status.id,
                 TaskHandle {
                     run_id: Uuid::new_v4(),
+                    run_lock: Arc::default(),
                     status: status.clone(),
                     cancel_tx: None,
                     retry_count: task.retry_count,
@@ -1876,173 +1559,220 @@ impl ToolManager {
 
         options.task_title = Some(title.clone());
 
-        // 创建任务句柄
-        let (cancel_tx, cancel_rx) = mpsc::channel(1);
-        let run_id = Uuid::new_v4();
-        let cookies_owned: Option<Vec<PlatformCookie>> = cookies.map(|c| c.to_vec());
-        let task_handle = TaskHandle {
-            run_id,
-            status: task_status.clone(),
-            cancel_tx: Some(cancel_tx),
-            retry_count: 0,
-            max_retries: self.max_retries,
-            options: Some(options.clone()),
-            cookies: cookies_owned.clone(),
-        };
-
-        // 存储任务
-        {
-            let mut tasks = self.tasks.write().await;
-            tasks.insert(task_id, task_handle);
-        }
-
-        // 持久化任务
-        {
-            let mut persistence = self.persistence.lock().await;
-            let _ = persistence.add_task(
-                task_status.clone(),
-                self.max_retries,
-                Some(options.clone()),
-                cookies_owned.clone(),
-            );
-        }
-
-        // 发送任务创建事件
-        self.broadcast_event(ToolManagerEvent::TaskUpdate(TaskUpdate::Created(
-            task_status,
-        )));
-
-        tracing::info!("📝 快速入队任务: {} - {}", task_id, title);
-
-        // 在后台异步启动下载
-        let download_client = self.download_client.clone();
-        let download_semaphore = self.download_semaphore.clone();
-        let tasks = self.tasks.clone();
-        let event_tx = self.event_tx.clone();
-        let persistence = self.persistence.clone();
-        let url_clone = url.to_string();
-
-        tokio::spawn(async move {
-            let _permit = match download_semaphore.acquire_owned().await {
-                Ok(p) => p,
-                Err(_) => return,
-            };
-
-            let cancelled = {
-                let guard = tasks.read().await;
-                !guard.get(&task_id).is_some_and(|task| {
-                    task.run_id == run_id
-                        && !matches!(task.status.state, TaskState::Paused | TaskState::Cancelled)
-                })
-            };
-            if cancelled {
-                return;
-            }
-            // 检测资源类型和下载策略
-            let is_direct = is_direct_resource(&url_clone);
-            let is_streaming = is_streaming_resource(&url_clone);
-            let has_ffmpeg_url = options.ffmpeg_url.is_some();
-            let has_download_url = options.download_url.is_some();
-
-            // 决定使用哪种下载方式
-            // 优先级：
-            // 1. 用户明确指定了 download_url → 直接下载
-            // 2. 用户明确指定了 ffmpeg_url → ffmpeg
-            // 3. 自动检测：is_streaming → ffmpeg
-            // 4. 自动检测：is_direct → 直接下载
-            // 5. 其他 → extractor（yt-dlp）
-
-            // 自动设置 download_url 或 ffmpeg_url（如果用户没有手动设置）
-            let mut options = options;
-            if !has_download_url && !has_ffmpeg_url {
-                if is_streaming {
-                    // 流媒体自动设置 ffmpeg_url
-                    options.ffmpeg_url = Some(url_clone.clone());
-                    tracing::debug!(
-                        "🔧 自动设置 ffmpeg_url 用于流媒体，ffmpeg_args长度={}",
-                        options.ffmpeg_args.len()
-                    );
-                } else if is_direct {
-                    // 直接资源自动设置 download_url
-                    options.download_url = Some(url_clone.clone());
-                    tracing::debug!("🔧 自动设置 download_url 用于直接资源");
-                }
-            }
-
-            let use_direct_download = if has_download_url || options.download_url.is_some() {
-                true
-            } else if has_ffmpeg_url || options.ffmpeg_url.is_some() {
-                false
-            } else {
-                is_direct && !is_streaming
-            };
-
-            let use_ffmpeg = if has_ffmpeg_url || options.ffmpeg_url.is_some() {
-                true
-            } else if has_download_url || options.download_url.is_some() {
-                false
-            } else {
-                is_streaming
-            };
-
-            if use_direct_download {
-                // 直接下载资源，使用新架构
-                tracing::info!("🔗 使用直接下载: {}", url_clone);
-                Self::run_download_task_new(
-                    task_id,
-                    run_id,
-                    url_clone,
-                    options,
-                    download_client,
-                    tasks,
-                    event_tx,
-                    persistence,
-                    cancel_rx,
-                    cookies_owned,
-                )
-                .await;
-            } else if use_ffmpeg {
-                // 流媒体使用 ffmpeg
-                tracing::info!("📺 使用 ffmpeg 拉流: {}", url_clone);
-                Self::run_download_task_new(
-                    task_id,
-                    run_id,
-                    url_clone,
-                    options,
-                    download_client,
-                    tasks,
-                    event_tx,
-                    persistence,
-                    cancel_rx,
-                    cookies_owned,
-                )
-                .await;
-            } else {
-                // 需要 yt-dlp 的资源（YouTube、Bilibili 等），统一走 download 库
-                tracing::info!("🎬 使用 yt-dlp（download 库）: {}", url_clone);
-                Self::run_download_task_new(
-                    task_id,
-                    run_id,
-                    url_clone,
-                    options,
-                    download_client,
-                    tasks,
-                    event_tx,
-                    persistence,
-                    cancel_rx,
-                    cookies_owned,
-                )
-                .await;
-            }
-        });
-
-        Ok(task_id)
+        let mut ids = self
+            .register_downloads(vec![(task_status, options)], cookies)
+            .await?;
+        Ok(ids.pop().expect("快速入队必须返回一个任务 ID"))
     }
 }
 
 // ==================== 辅助函数 ====================
 
 /// 从 URL 提取文件名作为标题
+fn apply_video_info(
+    task_status: &mut TaskStatus,
+    options: &mut DownloadOptions,
+    video_info: &VideoInfo,
+) -> DownloadResult<()> {
+    let platform_hint = platform_hint_from_url(&task_status.url);
+
+    // 如果解析器提供了直链，且用户选择的格式对应直链，则优先走直链下载（避免 yt-dlp）
+    //
+    // 额外支持“视频+音频”直链合并（例如 Bilibili DASH：bili_vqn120+bili_a30280）。
+    // 需要在“单直链兜底逻辑”之前处理，否则会误触发 best direct fallback。
+    // 注意：YouTube（googlevideo）直链通常依赖特定 headers/UA 且 URL 易过期，
+    // 用 ffmpeg 直接拉流也更容易触发 TLS/EOF 等问题；因此默认强制走 yt-dlp。
+    if platform_hint != Some("youtube")
+        && options.download_url.is_none()
+        && options.ffmpeg_url.is_none()
+    {
+        if let Some((video_url, audio_url)) =
+            try_select_direct_merge_pair(&options.format_id, &video_info.formats)
+        {
+            options.ffmpeg_url = Some(video_url);
+            options.ffmpeg_args = vec![
+                "-i".to_string(),
+                audio_url,
+                "-map".to_string(),
+                "0:v:0".to_string(),
+                "-map".to_string(),
+                "1:a:0".to_string(),
+                "-shortest".to_string(),
+            ];
+        }
+    }
+    if platform_hint != Some("youtube")
+        && options.download_url.is_none()
+        && options.ffmpeg_url.is_none()
+    {
+        // 若用户只选了“仅视频”的 DASH 直链（无音频），则自动挑选最优音频并用 ffmpeg 合并，
+        // 避免把 fMP4 分段当作 mp4 直下导致“文件无法播放”。
+        if let Some(selected) = video_info
+            .formats
+            .iter()
+            .find(|f| f.format_id == options.format_id)
+        {
+            let is_video_only = selected
+                .vcodec
+                .as_ref()
+                .map(|s| !s.is_empty() && s != "none")
+                .unwrap_or(false)
+                && selected
+                    .acodec
+                    .as_ref()
+                    .map(|s| !s.is_empty() && s != "none")
+                    .unwrap_or(false)
+                    == false;
+            if is_video_only {
+                if let (Some(video_url), Some(best_audio)) = (
+                    selected.download_url.clone(),
+                    select_best_audio_only_format(&video_info.formats),
+                ) {
+                    if let Some(audio_url) = best_audio.download_url.clone() {
+                        options.ffmpeg_url = Some(video_url);
+                        options.ffmpeg_args = vec![
+                            "-i".to_string(),
+                            audio_url,
+                            "-map".to_string(),
+                            "0:v:0".to_string(),
+                            "-map".to_string(),
+                            "1:a:0".to_string(),
+                            "-shortest".to_string(),
+                        ];
+                    }
+                }
+            }
+        }
+
+        if let Some(url) = video_info
+            .formats
+            .iter()
+            .find(|f| f.format_id == options.format_id)
+            .and_then(|f| f.download_url.clone())
+        {
+            options.download_url = Some(url);
+        } else if let Some(best) = select_best_direct_format(&video_info.formats) {
+            // UI 可能传入 yt-dlp 风格的 format 字符串；如果解析器已提供直链格式，
+            // 则直接选取“最高分辨率”的直链格式作为兜底，避免走 yt-dlp。
+            let best_is_video_only = best
+                .vcodec
+                .as_ref()
+                .map(|s| !s.is_empty() && s != "none")
+                .unwrap_or(false)
+                && best
+                    .acodec
+                    .as_ref()
+                    .map(|s| !s.is_empty() && s != "none")
+                    .unwrap_or(false)
+                    == false;
+
+            if best_is_video_only {
+                if let Some(audio) = select_best_audio_only_format(&video_info.formats) {
+                    if let (Some(video_url), Some(audio_url)) =
+                        (best.download_url.clone(), audio.download_url.clone())
+                    {
+                        options.ffmpeg_url = Some(video_url);
+                        options.ffmpeg_args = vec![
+                            "-i".to_string(),
+                            audio_url,
+                            "-map".to_string(),
+                            "0:v:0".to_string(),
+                            "-map".to_string(),
+                            "1:a:0".to_string(),
+                            "-shortest".to_string(),
+                        ];
+                    }
+                }
+            }
+
+            if options.ffmpeg_url.is_none() {
+                options.format_id = best.format_id.clone();
+                options.download_url = best.download_url.clone();
+            }
+        }
+    }
+    if task_status.title.is_none() {
+        task_status.title = Some(video_info.title.clone());
+    }
+    if matches!(
+        choose_download_strategy(options, &task_status.url),
+        DownloadStrategy::Auto | DownloadStrategy::YtDlp
+    ) {
+        task_status.output_path = None;
+        return Ok(());
+    }
+    if task_status.output_path.is_some() {
+        return Ok(());
+    }
+    let title_for_path = task_status
+        .title
+        .clone()
+        .unwrap_or_else(|| video_info.title.clone());
+
+    let output_path = generate_output_path(&options.output_path, &title_for_path, {
+        let format_id = options.format_id.as_str();
+        let primary_id = format_id
+            .split_once('+')
+            .map(|(l, _)| l)
+            .unwrap_or(format_id);
+        video_info
+            .formats
+            .iter()
+            .find(|f| f.format_id == primary_id)
+            .map(|f| f.ext.as_str())
+            .unwrap_or("mp4")
+    })
+    .map_err(|e| DownloadError::internal(e.to_string()))?;
+
+    task_status.output_path = Some(output_path);
+    Ok(())
+}
+
+fn reserve_output_path(
+    path: &Path,
+    task_id: TaskId,
+    live: &HashMap<TaskId, TaskHandle>,
+    history: &TaskPersistence,
+) -> DownloadResult<PathBuf> {
+    let history = history.get_all_tasks();
+    let is_reserved = |candidate: &Path| {
+        let occupies = |status: &TaskStatus| {
+            status.id != task_id
+                && status.state != TaskState::Cancelled
+                && status.output_path.as_deref().is_some_and(|other| {
+                    #[cfg(windows)]
+                    {
+                        other.to_string_lossy().to_lowercase()
+                            == candidate.to_string_lossy().to_lowercase()
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        other == candidate
+                    }
+                })
+        };
+        live.values().any(|task| occupies(&task.status))
+            || history
+                .iter()
+                .any(|task| !live.contains_key(&task.status.id) && occupies(&task.status))
+    };
+
+    if !path.exists() && !is_reserved(path) {
+        return Ok(path.to_path_buf());
+    }
+    let parent = path.parent().expect("下载目标必须包含目录");
+    let title = path
+        .file_stem()
+        .expect("下载目标必须包含文件名")
+        .to_string_lossy();
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("mp4");
+    magekit_shared::utils::generate_output_path_avoiding(parent, &title, extension, is_reserved)
+        .map_err(|error| DownloadError::internal(error.to_string()))
+}
+
 fn extract_title_from_url(url: &str) -> String {
     use url::Url;
 
@@ -2269,7 +1999,7 @@ fn looks_like_manifest_url(url: &str) -> bool {
     s.contains(".m3u8") || s.contains(".mpd")
 }
 
-fn choose_download_strategy(options: &DownloadOptions) -> DownloadStrategy {
+fn choose_download_strategy(options: &DownloadOptions, url: &str) -> DownloadStrategy {
     if let Some(stream_url) = options.ffmpeg_url.as_deref() {
         if looks_like_manifest_url(stream_url) {
             return DownloadStrategy::HlsDash;
@@ -2279,11 +2009,14 @@ fn choose_download_strategy(options: &DownloadOptions) -> DownloadStrategy {
 
     if let Some(download_url) = options.download_url.as_deref() {
         if looks_like_manifest_url(download_url) {
-            return DownloadStrategy::Auto;
+            return DownloadStrategy::HlsDash;
         }
         return DownloadStrategy::Direct;
     }
 
+    if platform_hint_from_url(url).is_some() && !looks_like_manifest_url(url) {
+        return DownloadStrategy::YtDlp;
+    }
     DownloadStrategy::Auto
 }
 
@@ -2321,6 +2054,106 @@ mod tests {
             max_retries: 3,
             speed_limit: Arc::new(RwLock::new(None)),
         }
+    }
+
+    #[tokio::test]
+    async fn same_named_tasks_reserve_distinct_outputs_while_queued() {
+        let directory = tempfile::tempdir().unwrap();
+        let manager = isolated_manager(directory.path(), 0);
+        let options = |url: &str| DownloadOptions {
+            output_path: directory.path().to_owned(),
+            download_url: Some(url.to_owned()),
+            ..Default::default()
+        };
+        let first = "https://example.test/a/video.mp4";
+        let second = "https://example.test/b/video.mp4";
+        let (first, second) = tokio::join!(
+            manager.quick_enqueue_download(first, options(first), None),
+            manager.quick_enqueue_download(second, options(second), None),
+        );
+        let history = manager.persistence.lock().await;
+        let path = |id| {
+            history
+                .get_task(id)
+                .unwrap()
+                .status
+                .output_path
+                .as_deref()
+                .unwrap()
+        };
+        let mut names = [
+            path(first.unwrap()).file_name(),
+            path(second.unwrap()).file_name(),
+        ];
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                Some(std::ffi::OsStr::new("video.mp4")),
+                Some(std::ffi::OsStr::new("video_1.mp4"))
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn channel_batch_registers_every_entry_before_download_permits_are_available() {
+        let directory = tempfile::tempdir().unwrap();
+        let manager = isolated_manager(directory.path(), 0);
+        let mut events = manager.subscribe();
+        let entries = (1..=3)
+            .map(|n| magekit_shared::ChannelVideoEntry {
+                id: n.to_string(),
+                title: format!("Video {n}"),
+                url: format!("https://example.test/watch/{n}"),
+                duration: None,
+                thumbnail: None,
+                uploader: None,
+                playlist_index: None,
+                selected: true,
+            })
+            .collect();
+        let ids = manager
+            .enqueue_channel_downloads(
+                entries,
+                DownloadOptions {
+                    output_path: directory.path().to_owned(),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let super::ToolManagerEvent::TaskUpdate(magekit_shared::TaskUpdate::BatchCreated(statuses)) =
+            events.try_recv().unwrap()
+        else {
+            panic!("一批任务只应发布一个创建事件");
+        };
+        assert_eq!(
+            ids,
+            statuses.iter().map(|status| status.id).collect::<Vec<_>>()
+        );
+        {
+            let history = manager.persistence.lock().await;
+            assert_eq!(history.get_all_tasks().len(), 3);
+            for (index, id) in ids.iter().enumerate() {
+                let task = history.get_task(*id).unwrap();
+                assert_eq!(task.status.state, TaskState::Queued);
+                assert_eq!(
+                    task.status.title.as_deref(),
+                    Some(format!("Video {}", index + 1).as_str())
+                );
+                assert!(task.options.as_ref().unwrap().resolve_before_download);
+            }
+        }
+        manager.cancel_download(ids[0]).await.unwrap();
+        assert_eq!(
+            manager.get_task_status(ids[0]).await.unwrap().state,
+            TaskState::Cancelled
+        );
+        assert_eq!(
+            manager.get_task_status(ids[1]).await.unwrap().state,
+            TaskState::Queued
+        );
     }
 
     async fn retry_http_fixture() -> (String, tokio::task::JoinHandle<()>) {
@@ -2374,7 +2207,7 @@ mod tests {
             .persistence
             .lock()
             .await
-            .store_restarted_task(
+            .store_task_plan(
                 status.clone(),
                 retry_count,
                 max_retries,
@@ -2387,6 +2220,7 @@ mod tests {
                 id,
                 TaskHandle {
                     run_id: Uuid::new_v4(),
+                    run_lock: Arc::default(),
                     status,
                     cancel_tx: None,
                     retry_count,
@@ -2456,6 +2290,101 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restores_interrupted_merge_using_the_saved_plan() {
+        let directory = tempfile::tempdir().unwrap();
+        let manager = isolated_manager(directory.path(), 1);
+        let (url, server) = retry_http_fixture().await;
+        let id = seed_failed_task(&manager, url, directory.path(), false, 0, 3).await;
+        {
+            let mut history = manager.persistence.lock().await;
+            let mut status = history.get_task(id).unwrap().status.clone();
+            status.state = TaskState::Merging;
+            history.update_task_status(id, status).unwrap();
+        }
+        let mut events = manager.subscribe();
+        manager.recover_interrupted_download(id).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match events.recv().await.unwrap() {
+                    super::ToolManagerEvent::TaskUpdate(magekit_shared::TaskUpdate::Completed(
+                        task,
+                        _,
+                    )) if task == id => break,
+                    super::ToolManagerEvent::TaskUpdate(magekit_shared::TaskUpdate::Failed(
+                        task,
+                        reason,
+                    )) if task == id => panic!("{reason}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read(directory.path().join("fixture.bin")).unwrap(),
+            b"fixture"
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn interrupted_merge_without_saved_options_leaves_merging_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let manager = isolated_manager(directory.path(), 1);
+        let mut status = TaskStatus::new(
+            Uuid::new_v4(),
+            "https://example.test/video".to_owned(),
+            None,
+        );
+        status.state = TaskState::Merging;
+        let id = status.id;
+        manager
+            .persistence
+            .lock()
+            .await
+            .add_task(status, 3, None, None)
+            .unwrap();
+        let mut events = manager.subscribe();
+        assert!(manager.recover_interrupted_download(id).await.is_err());
+        let state = manager.get_task_status(id).await.unwrap().state;
+        assert!(
+            matches!(&state, TaskState::Failed(error) if error.contains("No download options saved"))
+        );
+        assert_eq!(
+            manager
+                .persistence
+                .lock()
+                .await
+                .get_task(id)
+                .unwrap()
+                .status
+                .state,
+            state
+        );
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            super::ToolManagerEvent::TaskUpdate(magekit_shared::TaskUpdate::StateChanged(task, new_state))
+                if task == id && new_state == state
+        ));
+    }
+
+    #[tokio::test]
+    async fn history_keeps_two_tasks_for_one_url() {
+        let directory = tempfile::tempdir().unwrap();
+        let manager = isolated_manager(directory.path(), 0);
+        let url = "https://example.test/video";
+        let first = seed_failed_task(&manager, url.into(), directory.path(), false, 0, 3).await;
+        let second = seed_failed_task(&manager, url.into(), directory.path(), true, 0, 3).await;
+        let ids: std::collections::HashSet<_> = manager
+            .get_all_tasks()
+            .await
+            .into_iter()
+            .map(|task| task.id)
+            .collect();
+        assert_eq!(ids, std::collections::HashSet::from([first, second]));
+    }
+
+    #[tokio::test]
     async fn retry_limits_and_missing_options_do_not_consume_attempts() {
         let directory = tempfile::tempdir().unwrap();
         let manager = isolated_manager(directory.path(), 0);
@@ -2516,6 +2445,7 @@ mod tests {
             id,
             TaskHandle {
                 run_id: current_run,
+                run_lock: Arc::default(),
                 status,
                 cancel_tx: None,
                 retry_count: 0,
@@ -2832,12 +2762,12 @@ mod tests {
     }
 
     #[test]
-    fn test_choose_download_strategy_download_url_manifest_uses_auto() {
+    fn test_choose_download_strategy_download_url_manifest_uses_hls_dash() {
         let mut options = DownloadOptions::default();
         options.download_url = Some("https://example.com/playlist/index.m3u8".to_string());
         assert!(matches!(
-            super::choose_download_strategy(&options),
-            super::DownloadStrategy::Auto
+            super::choose_download_strategy(&options, "https://example.com/video"),
+            super::DownloadStrategy::HlsDash
         ));
     }
 
@@ -2846,7 +2776,7 @@ mod tests {
         let mut options = DownloadOptions::default();
         options.download_url = Some("https://example.com/video.mp4".to_string());
         assert!(matches!(
-            super::choose_download_strategy(&options),
+            super::choose_download_strategy(&options, "https://example.com/video"),
             super::DownloadStrategy::Direct
         ));
     }
@@ -2856,7 +2786,7 @@ mod tests {
         let mut options = DownloadOptions::default();
         options.ffmpeg_url = Some("https://example.com/playlist/index.m3u8".to_string());
         assert!(matches!(
-            super::choose_download_strategy(&options),
+            super::choose_download_strategy(&options, "https://example.com/video"),
             super::DownloadStrategy::HlsDash
         ));
     }

@@ -11,7 +11,9 @@
 //! - `tasks` - 任务管理功能
 
 mod capture;
+pub(crate) mod channel_history;
 mod download;
+pub(crate) mod recording;
 mod state;
 mod tasks;
 mod tools;

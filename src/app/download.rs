@@ -4,7 +4,7 @@
 //! 本模块提供便捷的同步包装方法，供 UI 层调用
 
 use anyhow::Result;
-use magekit_shared::{DownloadOptions, TaskId, VideoInfo};
+use magekit_shared::{ChannelVideoEntry, DownloadOptions, TaskId, VideoInfo};
 use std::path::PathBuf;
 
 use super::state::AppState;
@@ -63,14 +63,24 @@ impl AppState {
     ///
     /// 委托给 ToolManager 处理，返回任务 ID
     /// 任务状态通过事件自动更新到 AppState.tasks
-    pub fn start_download_in_background(
+    pub fn enqueue_channel_downloads(
         &self,
-        url: String,
-        output_dir: PathBuf,
-        format_id: String,
-        options: DownloadVideoOptions,
-    ) -> std::thread::JoinHandle<Result<TaskId>> {
-        self.start_download_in_background_with_info(url, output_dir, format_id, options, None)
+        entries: Vec<ChannelVideoEntry>,
+    ) -> tokio::task::JoinHandle<Result<usize>> {
+        let config = self.config();
+        let options = DownloadOptions {
+            output_path: config.download.default_output_path.clone(),
+            format_id: "bestvideo+bestaudio/best".into(),
+            ..Default::default()
+        };
+        let cookies = config.advanced.cookies.clone();
+        let tool_manager = self.tool_manager.clone();
+        self.runtime.spawn(async move {
+            Ok(tool_manager
+                .enqueue_channel_downloads(entries, options, Some(&cookies))
+                .await?
+                .len())
+        })
     }
 
     /// 开始下载任务（在后台线程中运行，带视频信息）

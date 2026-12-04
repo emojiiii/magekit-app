@@ -1,5 +1,7 @@
 //! 频道/作者页面主组件
 
+mod new_videos;
+
 use crate::app::AppState;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -20,11 +22,9 @@ use gpui_kit::component::{
 };
 use gpui_router::{use_location, use_navigate};
 use magekit_shared::{ChannelInfo, ChannelTab, ChannelTabType, ChannelVideoEntry};
+use std::collections::HashSet;
 use std::rc::Rc;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 struct TabPagingState {
@@ -131,9 +131,7 @@ pub struct ChannelPage {
     view_generation: u64,
     page_error: Option<String>,
     submitting: bool,
-    batch_progress: usize,
-    batch_total: usize,
-    batch_cancel: Arc<AtomicBool>,
+    new_videos: Option<Result<new_videos::NewVideos, String>>,
 }
 
 /// 视频项的固定高度
@@ -232,9 +230,7 @@ impl ChannelPage {
             view_generation: 0,
             page_error: None,
             submitting: false,
-            batch_progress: 0,
-            batch_total: 0,
-            batch_cancel: Arc::new(AtomicBool::new(false)),
+            new_videos: None,
         }
     }
 
@@ -554,6 +550,7 @@ impl ChannelPage {
 
         self.loading_more = true;
         self.page_error = None;
+        self.new_videos = None;
         let request = PageRequest {
             channel: self.request_generation,
             view: self.view_generation,
@@ -829,6 +826,7 @@ impl ChannelPage {
                         this.current_page = 0;
                         this.scroll_handle = VirtualListScrollHandle::new();
                         this.update_item_sizes();
+                        this.load_new_videos(cx);
                     }
                     Err(e) => {
                         tracing::error!("❌ 频道解析失败: url={}, err={}", url_for_log, e);
@@ -922,100 +920,95 @@ impl ChannelPage {
             return;
         }
 
+        self.enqueue_entries(selected_entries, window, cx);
+    }
+
+    fn enqueue_entries(
+        &mut self,
+        selected_entries: Vec<ChannelVideoEntry>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.submitting || selected_entries.is_empty() {
+            return;
+        }
         self.submitting = true;
-        self.batch_progress = 0;
-        self.batch_total = selected_entries.len();
-        self.batch_cancel = Arc::new(AtomicBool::new(false));
-        let cancel = self.batch_cancel.clone();
+        let selected: HashSet<_> = selected_entries
+            .iter()
+            .map(crate::app::channel_history::entry_key)
+            .collect();
+        let scope = self
+            .new_videos
+            .as_ref()
+            .and_then(|result| result.as_ref().ok())
+            .map(|info| info.scope.clone());
+        let journal = self.app_state.channel_history.clone();
         let tab_index = self.current_tab_index;
-        let app_state = self.app_state.clone();
-        let output_dir = app_state.config().download.default_output_path.clone();
+        let enqueue = self.app_state.enqueue_channel_downloads(selected_entries);
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
-            let mut added = 0usize;
-            let mut errors = Vec::new();
-            // 逐个创建，避免为大型频道一次生成数百个线程；成功项立即取消选中。
-            for entry in selected_entries {
-                if cancel.load(Ordering::Relaxed) {
-                    break;
+            let result = enqueue
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|result| result);
+            let tracking_error = if result.is_ok() {
+                if let Some(scope) = scope {
+                    let keys = selected.iter().cloned().collect();
+                    smol::unblock(move || journal.mark_seen(&scope, keys))
+                        .await
+                        .err()
+                } else {
+                    None
                 }
-                let handle = app_state.start_download_in_background(
-                    entry.url.clone(),
-                    output_dir.clone(),
-                    "bestvideo+bestaudio/best".into(),
-                    crate::app::DownloadVideoOptions {
-                        embed_metadata: true,
-                        embed_thumbnail: false,
-                        download_subtitles: false,
-                        audio_only: false,
-                    },
-                );
-                let result = smol::unblock(move || {
-                    handle.join().unwrap_or_else(|_| {
-                        Err(anyhow::anyhow!(crate::i18n::tr("创建下载任务失败")))
-                    })
-                })
-                .await;
-                let success = result.is_ok();
+            } else {
+                None
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.submitting = false;
                 match result {
-                    Ok(_) => added += 1,
-                    Err(error) => errors.push(format!("{}: {}", entry.title, error)),
-                }
-                if this
-                    .update_in(cx, |this, _, cx| {
-                        this.batch_progress += 1;
-                        if success {
-                            if let ChannelState::Ready(info) = &mut this.state {
-                                let entries = match tab_index {
-                                    None => Some(&mut info.entries),
-                                    Some(index) => {
-                                        info.tabs.get_mut(index).map(|tab| &mut tab.entries)
-                                    }
-                                };
-                                if let Some(entries) = entries {
-                                    for item in
-                                        entries.iter_mut().filter(|item| item.id == entry.id)
-                                    {
-                                        item.selected = false;
-                                    }
+                    Ok(added) => {
+                        if let ChannelState::Ready(info) = &mut this.state {
+                            let entries = match tab_index {
+                                None => Some(&mut info.entries),
+                                Some(index) => info.tabs.get_mut(index).map(|tab| &mut tab.entries),
+                            };
+                            if let Some(entries) = entries {
+                                for entry in entries.iter_mut().filter(|entry| {
+                                    selected
+                                        .contains(&crate::app::channel_history::entry_key(entry))
+                                }) {
+                                    entry.selected = false;
                                 }
                             }
                         }
-                        cx.notify();
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.submitting = false;
-                if errors.is_empty() {
-                    window.push_notification(
-                        Notification::success(crate::i18n::format(
-                            "已添加 {} 个下载任务",
-                            &[added.to_string()],
-                        )),
-                        cx,
-                    );
-                    if added > 0
-                        && !cancel.load(Ordering::Relaxed)
-                        && use_location(cx).pathname.as_ref() == "/channel"
-                    {
-                        use_navigate(cx)("/tasks".into());
+                        if let Some(Ok(delta)) = &mut this.new_videos {
+                            delta.entries.retain(|entry| {
+                                !selected.contains(&crate::app::channel_history::entry_key(entry))
+                            });
+                        }
+                        window.push_notification(
+                            Notification::success(crate::i18n::format(
+                                "已添加 {} 个下载任务",
+                                &[added.to_string()],
+                            )),
+                            cx,
+                        );
+                        if let Some(error) = tracking_error {
+                            let message =
+                                crate::i18n::format("无法保存配置：{}", &[error.to_string()]);
+                            window.push_notification(Notification::warning(&message), cx);
+                        }
+                        if use_location(cx).pathname.as_ref() == "/channel" {
+                            use_navigate(cx)("/tasks".into());
+                        }
                     }
-                } else {
-                    window.push_notification(
+                    Err(error) => window.push_notification(
                         Notification::error(crate::i18n::format(
-                            "已添加 {} 个任务，{} 个失败。{}",
-                            &[
-                                added.to_string(),
-                                errors.len().to_string(),
-                                errors[0].clone(),
-                            ],
+                            "开始下载失败: {}",
+                            &[error.to_string()],
                         )),
                         cx,
-                    );
+                    ),
                 }
                 cx.notify();
             });
@@ -1389,6 +1382,24 @@ impl ChannelPage {
                             .flex()
                             .items_center()
                             .gap_2()
+                            .when_some(self.new_videos.as_ref(), |controls, delta| {
+                                let label = match delta {
+                                    Ok(delta) => crate::i18n::format(
+                                        "新增视频（{}）",
+                                        &[delta.entries.len().to_string()],
+                                    ),
+                                    Err(_) => crate::i18n::tr("新增视频").to_owned(),
+                                };
+                                controls.child(
+                                    Button::new("channel-new-videos")
+                                        .outline()
+                                        .label(label)
+                                        .disabled(self.submitting)
+                                        .on_click(cx.listener(|page, _, window, cx| {
+                                            page.show_new_videos(window, cx)
+                                        })),
+                                )
+                            })
                             // 全选按钮
                             .child(
                                 Checkbox::new("select-all")
@@ -1418,32 +1429,6 @@ impl ChannelPage {
             )
             // Tab 选择器
             .when_some(tab_buttons, |el, tabs| el.child(tabs))
-            .when(self.submitting, |column| {
-                column.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_3()
-                        .child(div().text_sm().child(crate::i18n::format(
-                            "正在添加任务: {} / {}",
-                            &[
-                                self.batch_progress.to_string(),
-                                self.batch_total.to_string(),
-                            ],
-                        )))
-                        .child(
-                            Button::new("stop-batch")
-                                .outline()
-                                .label(crate::i18n::tr("停止添加"))
-                                .disabled(self.batch_cancel.load(Ordering::Relaxed))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.batch_cancel.store(true, Ordering::Relaxed);
-                                    cx.notify();
-                                })),
-                        ),
-                )
-            })
             .when_some(self.page_error.clone(), |column, error| {
                 column.child(
                     div()
